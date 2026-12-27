@@ -1,0 +1,95 @@
+namespace blood_bank_core
+
+/// Return the highest `version_code` release of an app, if any.
+pub fn latest_release(app: AppListing) -> Option<ApkRelease> {
+    if app.releases.is_empty() {
+        return .None
+    }
+    let best_idx: u64 = 0
+    for i in 1..app.releases.len() {
+        if app.releases[i].version_code > app.releases[best_idx].version_code {
+            best_idx = i
+        }
+    }
+    .Some(app.releases[best_idx].clone())
+}
+
+/// Compare installed apps against a repository index and return available updates.
+pub fn compute_updates(index: RepoIndex, installed: Vec<InstalledApp>) -> Vec<UpdateItem> {
+    let updates: Vec<UpdateItem> = []
+    for i in 0..installed.len() {
+        let inst = installed[i]
+        for j in 0..index.apps.len() {
+            let app = index.apps[j]
+            if app.id == inst.id {
+                if latest_release(app) is .Some(rel) {
+                    if rel.version_code > inst.version_code {
+                        updates.push(UpdateItem {
+                            app_id: app.id.clone(),
+                            app_name: app.name.clone(),
+                            installed_version_code: inst.version_code,
+                            installed_version_name: inst.version_name.clone(),
+                            latest_version_code: rel.version_code,
+                            latest_version_name: rel.version_name.clone(),
+                            apk_url: rel.apk_url.clone(),
+                            sha256: rel.sha256.clone(),
+                            size_bytes: rel.size_bytes,
+                            changelog: rel.changelog.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    updates
+}
+
+@derive(Copy)
+priv struct ScoredApp {
+    idx: u64,
+    score: i64,
+}
+
+/// Search and filter apps by optional category and fuzzy query string.
+/// Returns matching indices into `apps` sorted by descending relevance score.
+pub fn search_app_indices(apps: Vec<AppListing>, query: str, category: str) -> Vec<u64> {
+    let trimmed = query.trim()
+    let cat_trimmed = category.trim()
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<ScoredApp> = []
+
+    for i in 0..apps.len() {
+        let app = apps[i]
+        if !cat_trimmed.is_empty() && cat_trimmed != "All" && app.category != cat_trimmed {
+            continue
+        }
+        if trimmed.is_empty() {
+            scored.push(ScoredApp { idx: i, score: 0i64 })
+        } else {
+            let hay = "${app.name} ${app.summary} ${app.id} ${app.category}"
+            let needle_bytes = std.bytes.of_str(trimmed)
+            let hay_bytes = std.bytes.of_str(hay)
+            if matcher.score_only(needle_bytes.view_of(), hay_bytes.view_of()) is .Some(sc) {
+                scored.push(ScoredApp { idx: i, score: sc })
+            }
+        }
+    }
+
+    // Simple insertion sort by descending score (tie-break by original index)
+    let n = scored.len()
+    for i in 1..n {
+        let cur = scored[i]
+        let j = i
+        while j > 0 && scored[j - 1].score < cur.score {
+            scored[j] = scored[j - 1]
+            j -= 1
+        }
+        scored[j] = cur
+    }
+
+    let result: Vec<u64> = []
+    for i in 0..scored.len() {
+        result.push(scored[i].idx)
+    }
+    result
+}

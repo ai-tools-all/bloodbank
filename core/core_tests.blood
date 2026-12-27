@@ -1,0 +1,165 @@
+namespace blood_bank_core
+
+test "validate_app_id accepts valid android package names and rejects bad ones" {
+    validate_app_id("org.bloodbank.counter")?
+    validate_app_id("dev.blood_apps.notes2")?
+
+    let ok_bad_1 = true
+    validate_app_id("single") catch { CoreError.InvalidAppId => ok_bad_1 = false, _ => ? }
+    assert !ok_bad_1
+
+    let ok_bad_2 = true
+    validate_app_id("Org.Upper.Case") catch { CoreError.InvalidAppId => ok_bad_2 = false, _ => ? }
+    assert !ok_bad_2
+
+    let ok_bad_3 = true
+    validate_app_id("org..empty") catch { CoreError.InvalidAppId => ok_bad_3 = false, _ => ? }
+    assert !ok_bad_3
+}
+
+test "property: version_code monotonicity enforces strict increase" (seed: u64, mut random: std.Tape) {
+    let prev = random.pick(100_000) + 1
+    let delta = random.pick(10_000) + 1
+    validate_version_monotonic(.Some(prev), prev + delta)?
+
+    let accepted_equal = true
+    validate_version_monotonic(.Some(prev), prev) catch { CoreError.VersionNotMonotonic => accepted_equal = false, _ => ? }
+    assert !accepted_equal
+}
+
+test "ed25519 sign and verify round-trip rejects tampering" {
+    let seed_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let pub_hex = ed25519_public_hex(seed_hex)?
+    assert pub_hex.len() == 64
+
+    let payload = std.bytes.of_str("blood-bank-index-v1")
+    let sig_hex = ed25519_sign_hex(seed_hex, payload.view_of())?
+    assert sig_hex.len() == 128
+    assert ed25519_verify_hex(pub_hex, payload.view_of(), sig_hex)
+
+    let tampered = std.bytes.of_str("blood-bank-index-v2")
+    assert !ed25519_verify_hex(pub_hex, tampered.view_of(), sig_hex)
+    assert key_fingerprint(pub_hex).len() == 19
+}
+
+test "sha256_hex verifies matching bytes and rejects mismatch" {
+    let data = std.bytes.of_str("hello blood bank")
+    let digest = sha256_hex(data.view_of())
+    assert digest.len() == 64
+    assert verify_sha256_hex(data.view_of(), digest)
+    let other = std.bytes.of_str("hello blood bank!")
+    assert !verify_sha256_hex(other.view_of(), digest)
+}
+
+test "audit_package_blood extracts capabilities and ffi badges accurately" {
+    let pure_manifest = """
+Package {
+    name: "calc"
+    caps: []
+}
+"""
+    let pure_audit = audit_package_blood(pure_manifest)
+    assert !pure_audit.unrestricted
+    assert pure_audit.caps.is_empty()
+    assert !pure_audit.uses_ffi
+    assert pure_audit.badges.len() == 1
+    assert pure_audit.badges[0] == "Pure Blood (No Host Caps)"
+
+    let net_ffi_manifest = """
+Package {
+    name: "weather"
+    caps: [.Clock, .Net, .Fs]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}
+"""
+    let audit = audit_package_blood(net_ffi_manifest)
+    assert !audit.unrestricted
+    assert audit.caps.len() == 3
+    assert audit.uses_ffi
+    assert audit.uses_callbacks
+}
+
+test "compute_updates finds newer version_code and ignores up-to-date apps" {
+    let rel1 = ApkRelease {
+        version_code: 1,
+        version_name: "1.0.0",
+        abi: "arm64-v8a",
+        min_sdk: 28,
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        size_bytes: 1024,
+        apk_url: "/v1/apks/org.bloodbank.timer/1.apk",
+        changelog: "Initial release",
+        published_at: 1000,
+        blood_toolchain: "0.0.25",
+    }
+    let rel2 = ApkRelease {
+        version_code: 2,
+        version_name: "1.1.0",
+        abi: "arm64-v8a",
+        min_sdk: 28,
+        sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        size_bytes: 2048,
+        apk_url: "/v1/apks/org.bloodbank.timer/2.apk",
+        changelog: "Faster timer",
+        published_at: 2000,
+        blood_toolchain: "0.0.25",
+    }
+    let app = AppListing {
+        id: "org.bloodbank.timer",
+        name: "Blood Timer",
+        summary: "Minimal countdown timer",
+        description: "Built in Blood",
+        author: "Abhishek",
+        license: "MIT",
+        category: "Utilities",
+        source_url: "https://example.org/timer",
+        publisher_pubkey: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        capabilities: CapabilityAudit {
+            caps: ["Clock"],
+            unrestricted: false,
+            uses_ffi: true,
+            uses_callbacks: false,
+            badges: ["Clock", "Native FFI"],
+        },
+        releases: [rel1, rel2],
+    }
+    let index = RepoIndex {
+        format_version: 1,
+        repo: RepoMeta {
+            name: "Local Blood Bank",
+            description: "Dev repo",
+            base_url: "http://10.0.2.2:8787",
+            pubkey_hex: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            updated_at: 2000,
+        },
+        apps: [app],
+    }
+
+    // JSON round-trip check
+    let encoded = std.json.encode<RepoIndex>(index)
+    let decoded = std.json.decode<RepoIndex>(encoded)?
+    assert decoded.apps.len() == 1
+    assert decoded.apps[0].id == "org.bloodbank.timer"
+
+    // Update detection
+    let updates = compute_updates(decoded, [
+        InstalledApp { id: "org.bloodbank.timer", version_code: 1, version_name: "1.0.0" },
+    ])
+    assert updates.len() == 1
+    assert updates[0].latest_version_code == 2
+    assert updates[0].latest_version_name == "1.1.0"
+
+    let none_due = compute_updates(decoded, [
+        InstalledApp { id: "org.bloodbank.timer", version_code: 2, version_name: "1.1.0" },
+    ])
+    assert none_due.is_empty()
+
+    // Fuzzy search
+    let hits = search_app_indices(decoded.apps, "tmr", "Utilities")
+    assert hits.len() == 1
+    assert hits[0] == 0
+    let wrong_cat = search_app_indices(decoded.apps, "timer", "Games")
+    assert wrong_cat.is_empty()
+}

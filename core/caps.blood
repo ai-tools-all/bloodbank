@@ -1,0 +1,141 @@
+namespace blood_bank_core
+
+priv fn known_cap_label(cap: str) -> Option<str> {
+    if cap == "Fs" { return .Some("Filesystem") }
+    if cap == "Net" { return .Some("Network") }
+    if cap == "Process" { return .Some("Processes") }
+    if cap == "Env" { return .Some("Environment") }
+    if cap == "Stdio" { return .Some("Console I/O") }
+    if cap == "Tty" { return .Some("Terminal") }
+    if cap == "Clock" { return .Some("Clock") }
+    if cap == "Random" { return .Some("Randomness") }
+    if cap == "Db" { return .Some("Database") }
+    if cap == "Scheduler" { return .Some("Background Tasks") }
+    .None
+}
+
+priv fn push_unique(mut xs: Vec<str>, item: str) {
+    for i in 0..xs.len() {
+        if xs[i] == item {
+            return
+        }
+    }
+    xs.push(item.clone())
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Extract all `.CapName` tokens inside a `[ ... ]` list segment.
+priv fn parse_cap_tokens(list_text: str, mut out: Vec<str>) {
+    let n = list_text.len()
+    let i: u64 = 0
+    while i < n {
+        if list_text.byte(i) == '.' && i + 1 < n {
+            let start = i + 1
+            let end = start
+            while end < n && is_ident_byte(list_text.byte(end)) {
+                end += 1
+            }
+            if end > start {
+                let name = list_text[start..end].clone()
+                if known_cap_label(name) is .Some(_) {
+                    push_unique(mut out, name)
+                }
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Audit a Blood `package.blood` manifest text to extract declared capabilities and FFI flags.
+/// Produces transparent F-Droid-style permission badges for Blood Android apps.
+pub fn audit_package_blood(manifest_text: str) -> CapabilityAudit {
+    let caps: Vec<str> = []
+    let has_top_level_caps = false
+    let uses_ffi = false
+    let uses_callbacks = false
+
+    let lines = manifest_text.lines()
+    let in_deps = false
+    let dep_depth: i64 = 0
+
+    for idx in 0..lines.len() {
+        let raw = lines[idx]
+        // Strip single-line comments `// ...`
+        let line = match raw.find("//") ?? raw.len() {
+            pos => raw[0..pos].trim(),
+        }
+        if line.is_empty() {
+            continue
+        }
+
+        if line.contains("allow_ffi: true") || line.starts_with("ffi:") {
+            uses_ffi = true
+        }
+        if line.contains("allow_callbacks:") {
+            uses_callbacks = true
+        }
+
+        // Track whether we are inside `deps: [...]` so we distinguish package-level `caps:` from Dep `caps:`.
+        if !in_deps && line.starts_with("deps:") {
+            in_deps = true
+            dep_depth = 0
+        }
+
+        if !in_deps && line.starts_with("caps:") {
+            has_top_level_caps = true
+            let bracket_start = line.find("[") ?? line.len()
+            if bracket_start < line.len() {
+                let bracket_end = line.find("]") ?? line.len()
+                if bracket_end > bracket_start {
+                    parse_cap_tokens(line[bracket_start + 1..bracket_end].clone(), mut caps)
+                }
+            }
+        }
+
+        if in_deps {
+            for b_i in 0..line.len() {
+                let ch = line.byte(b_i)
+                if ch == '[' { dep_depth += 1 }
+                if ch == ']' { dep_depth -= 1 }
+            }
+            if dep_depth <= 0 {
+                in_deps = false
+            }
+        }
+    }
+
+    let unrestricted = !has_top_level_caps
+    let badges: Vec<str> = []
+
+    if !unrestricted && caps.is_empty() && !uses_ffi {
+        badges.push("Pure Blood (No Host Caps)")
+    } else {
+        if unrestricted {
+            badges.push("Unrestricted Host Caps")
+        }
+        for i in 0..caps.len() {
+            if known_cap_label(caps[i]) is .Some(label) {
+                push_unique(mut badges, label)
+            }
+        }
+        if uses_ffi {
+            push_unique(mut badges, "Native FFI")
+        }
+        if uses_callbacks {
+            push_unique(mut badges, "Native Callbacks")
+        }
+    }
+
+    CapabilityAudit {
+        caps,
+        unrestricted,
+        uses_ffi,
+        uses_callbacks,
+        badges,
+    }
+}

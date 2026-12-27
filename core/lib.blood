@@ -1,9 +1,220 @@
 namespace blood_bank_core
 
-pub fn greet() -> str {
-    "hello from blood_bank_core\n"
+/// Errors returned by pure Blood Bank domain validation, crypto, and manifest logic.
+@derive(Copy, Eq, Show)
+pub enum CoreError {
+    InvalidAppId,
+    InvalidVersion,
+    InvalidSha256,
+    InvalidHexKey,
+    InvalidSignature,
+    VersionNotMonotonic,
+    InvalidField,
 }
 
-test "greets" {
-    assert greet() == "hello from blood_bank_core\n"
+/// Summary of Blood capabilities and FFI usage audited from an app's `package.blood`.
+@derive(std.Json, Eq, Show)
+pub struct CapabilityAudit {
+    /// Declared host capabilities (e.g. "Fs", "Net", "Clock"). Empty when pure or omitted.
+    pub caps: Vec<str>,
+    /// True when `caps: [...]` was omitted from `package.blood` (all host caps allowed).
+    pub unrestricted: bool,
+    /// True when `ffi:` or `allow_ffi: true` appears in the manifest.
+    pub uses_ffi: bool,
+    /// True when `allow_callbacks` appears in the manifest.
+    pub uses_callbacks: bool,
+    /// Human-readable F-Droid-style summary badges (e.g. "Pure Blood", "Network", "Native FFI").
+    pub badges: Vec<str>,
+}
+
+/// One signed Android APK release of a Blood app.
+@derive(std.Json, Eq, Show)
+pub struct ApkRelease {
+    pub version_code: u64,
+    pub version_name: str,
+    pub abi: str,
+    pub min_sdk: u32,
+    pub sha256: str,
+    pub size_bytes: u64,
+    pub apk_url: str,
+    pub changelog: str,
+    pub published_at: i64,
+    pub blood_toolchain: str,
+}
+
+/// One Blood app listed in a Blood Bank repository.
+@derive(std.Json, Eq, Show)
+pub struct AppListing {
+    /// Android applicationId (e.g. "org.bloodbank.counter").
+    pub id: str,
+    pub name: str,
+    pub summary: str,
+    pub description: str,
+    pub author: str,
+    pub license: str,
+    pub category: str,
+    pub source_url: str,
+    pub publisher_pubkey: str,
+    pub capabilities: CapabilityAudit,
+    pub releases: Vec<ApkRelease>,
+}
+
+/// Metadata describing a federated Blood Bank repository.
+@derive(std.Json, Eq, Show)
+pub struct RepoMeta {
+    pub name: str,
+    pub description: str,
+    pub base_url: str,
+    pub pubkey_hex: str,
+    pub updated_at: i64,
+}
+
+/// Signed repository index served at `GET /v1/index.json` (with `GET /v1/index.sig`).
+@derive(std.Json, Eq, Show)
+pub struct RepoIndex {
+    pub format_version: u32,
+    pub repo: RepoMeta,
+    pub apps: Vec<AppListing>,
+}
+
+/// Local record of an app currently installed on an Android device.
+@derive(std.Json, Eq, Show)
+pub struct InstalledApp {
+    pub id: str,
+    pub version_code: u64,
+    pub version_name: str,
+}
+
+/// Actionable update computed by comparing an installed app against a repository index.
+@derive(std.Json, Eq, Show)
+pub struct UpdateItem {
+    pub app_id: str,
+    pub app_name: str,
+    pub installed_version_code: u64,
+    pub installed_version_name: str,
+    pub latest_version_code: u64,
+    pub latest_version_name: str,
+    pub apk_url: str,
+    pub sha256: str,
+    pub size_bytes: u64,
+    pub changelog: str,
+}
+
+/// Payload submitted by a Blood app developer to `POST /v1/publish`.
+@derive(std.Json, Eq, Show)
+pub struct PublishRequest {
+    pub app_id: str,
+    pub name: str,
+    pub summary: str,
+    pub description: str,
+    pub author: str,
+    pub license: str,
+    pub category: str,
+    pub source_url: str,
+    pub version_code: u64,
+    pub version_name: str,
+    pub abi: str,
+    pub min_sdk: u32,
+    pub changelog: str,
+    pub blood_toolchain: str,
+    /// Raw `package.blood` text of the app so the server audits its Blood capabilities.
+    pub package_blood: str,
+    /// Lowercase hex SHA-256 of the raw APK bytes.
+    pub apk_sha256: str,
+    /// Base64-encoded raw Android APK bytes.
+    pub apk_base64: str,
+    /// Lowercase hex 32-byte Ed25519 publisher public key.
+    pub publisher_pubkey: str,
+    /// Lowercase hex 64-byte Ed25519 signature over `publish_signing_payload(...)`.
+    pub signature_hex: str,
+}
+
+/// Response returned by `POST /v1/publish`.
+@derive(std.Json, Eq, Show)
+pub struct PublishResponse {
+    pub app_id: str,
+    pub version_code: u64,
+    pub version_name: str,
+    pub apk_sha256: str,
+    pub apk_url: str,
+    pub index_signature_hex: str,
+}
+
+/// Validate an Android `applicationId` such as `org.bloodbank.counter`.
+/// Requires at least two dot-separated segments, lowercase ASCII letters, digits, or `_`.
+pub fn validate_app_id(id: str) fails { CoreError } {
+    if id.len() < 3 || id.len() > 128 {
+        fail .InvalidAppId
+    }
+    let parts = id.split(".")
+    if parts.len() < 2 {
+        fail .InvalidAppId
+    }
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            fail .InvalidAppId
+        }
+        let first = seg.byte(0)
+        let first_ok = first >= 'a' && first <= 'z'
+        if !first_ok {
+            fail .InvalidAppId
+        }
+        for j in 0..seg.len() {
+            let c = seg.byte(j)
+            let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+            if !ok {
+                fail .InvalidAppId
+            }
+        }
+    }
+}
+
+/// Validate a 64-character lowercase hex SHA-256 string.
+pub fn validate_sha256_hex(hex: str) fails { CoreError } {
+    if hex.len() != 64 || !std.enc.is_lower_hex(hex) {
+        fail .InvalidSha256
+    }
+}
+
+/// Validate a SemVer version name (e.g. "1.0.0" or "0.2.1-beta.1").
+pub fn validate_version_name(version_name: str) fails { CoreError } {
+    let _ = semver.Version.parse(version_name) catch { _ => fail .InvalidVersion }
+}
+
+/// Validate that a candidate `version_code` strictly increases over an existing latest code.
+pub fn validate_version_monotonic(existing_max: Option<u64>, candidate: u64) fails { CoreError } {
+    if candidate == 0 {
+        fail .InvalidVersion
+    }
+    match existing_max {
+        .None => ()
+        .Some(prev) => {
+            if candidate <= prev {
+                fail .VersionNotMonotonic
+            }
+        }
+    }
+}
+
+/// Validate a `PublishRequest` structurally (before cryptographic & APK byte verification).
+pub fn validate_publish_fields(req: PublishRequest) fails { CoreError } {
+    validate_app_id(req.app_id)?
+    validate_version_name(req.version_name)?
+    if req.version_code == 0 {
+        fail .InvalidVersion
+    }
+    if req.name.trim().is_empty() || req.summary.trim().is_empty() || req.abi.trim().is_empty() {
+        fail .InvalidField
+    }
+    if req.min_sdk < 28u32 {
+        fail .InvalidField
+    }
+    validate_sha256_hex(req.apk_sha256)?
+    if req.publisher_pubkey.len() != 64 || !std.enc.is_lower_hex(req.publisher_pubkey) {
+        fail .InvalidHexKey
+    }
+    if req.signature_hex.len() != 128 || !std.enc.is_lower_hex(req.signature_hex) {
+        fail .InvalidSignature
+    }
 }
