@@ -1,13 +1,297 @@
 namespace blood_bank_cli
 
-pub fn greet() -> str {
-    "hello from blood_bank_cli\n"
+/// Local metadata manifest (`bloodbank.json`) living in a Blood Android app directory.
+@derive(std.Json, Eq, Show)
+pub struct AppManifest {
+    pub app_id: str,
+    pub name: str,
+    pub summary: str,
+    pub description: str,
+    pub author: str,
+    pub license: str,
+    pub category: str,
+    pub source_url: str,
+    pub version_code: u64,
+    pub version_name: str,
+    pub abi: str,
+    pub min_sdk: u32,
+    pub changelog: str,
+    pub blood_toolchain: str,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Persisted developer Ed25519 publisher keypair (`publisher.key.json`).
+@derive(std.Json, Eq, Show)
+pub struct PublisherKeyFile {
+    pub seed_hex: str,
+    pub pubkey_hex: str,
+    pub fingerprint: str,
 }
 
-test "greets" {
-    assert greet() == "hello from blood_bank_cli\n"
+pub fn encode_base64_str(bytes: [u8]) -> str {
+    let out_len = std.enc.base64_encoded_len(bytes.len, .Standard)
+    let buf: Vec<u8> = Vec.with_capacity(out_len)
+    for _ in 0..out_len {
+        buf.push(0u8)
+    }
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut buf.slice_mut(0, out_len))
+    std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => "" }
+}
+
+/// Build a signed `PublishRequest` from a manifest, `package.blood` text, raw APK bytes, and publisher key.
+pub fn build_publish_request(
+    manifest: AppManifest,
+    package_blood: str,
+    apk_bytes: [u8],
+    key: PublisherKeyFile,
+) -> blood_bank_core.PublishRequest fails { blood_bank_core.CoreError } {
+    let apk_sha = blood_bank_core.sha256_hex(apk_bytes)
+    let apk_b64 = encode_base64_str(apk_bytes)
+    let payload = blood_bank_core.publish_signing_payload(
+        manifest.app_id,
+        manifest.version_code,
+        manifest.version_name,
+        manifest.abi,
+        apk_sha,
+    )
+    let payload_bytes = std.bytes.of_str(payload)
+    let sig_hex = blood_bank_core.ed25519_sign_hex(key.seed_hex, payload_bytes.view_of())?
+    blood_bank_core.PublishRequest {
+        app_id: manifest.app_id.clone(),
+        name: manifest.name.clone(),
+        summary: manifest.summary.clone(),
+        description: manifest.description.clone(),
+        author: manifest.author.clone(),
+        license: manifest.license.clone(),
+        category: manifest.category.clone(),
+        source_url: manifest.source_url.clone(),
+        version_code: manifest.version_code,
+        version_name: manifest.version_name.clone(),
+        abi: manifest.abi.clone(),
+        min_sdk: manifest.min_sdk,
+        changelog: manifest.changelog.clone(),
+        blood_toolchain: manifest.blood_toolchain.clone(),
+        package_blood: package_blood.clone(),
+        apk_sha256: apk_sha,
+        apk_base64: apk_b64,
+        publisher_pubkey: key.pubkey_hex.clone(),
+        signature_hex: sig_hex,
+    }
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn usage() -> str {
+    """
+Blood Bank CLI (blood_bank_cli)
+
+Usage:
+  blood-bank keygen [--out publisher.key.json]
+  blood-bank publish --server URL --key KEY_JSON --manifest bloodbank.json --apk APP.apk [--package package.blood]
+  blood-bank inspect --server URL
+"""
+}
+
+priv fn cmd_keygen(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let out_path = flag_value(args, "--out") ?? "publisher.key.json"
+    let seed = std.crypto.ed25519_keygen() catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to generate Ed25519 key")
+            return 1u8
+        }
+    }
+    let seed_hex = std.enc.hex_32(seed)
+    let pubkey_hex = blood_bank_core.ed25519_public_hex(seed_hex) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to derive Ed25519 public key")
+            return 1u8
+        }
+    }
+    let fp = blood_bank_core.key_fingerprint(pubkey_hex)
+    let kf = PublisherKeyFile {
+        seed_hex,
+        pubkey_hex: pubkey_hex.clone(),
+        fingerprint: fp.clone(),
+    }
+    let encoded = std.json.encode_pretty<PublisherKeyFile>(kf)
+    std.sys.write_text(out_path, "$encoded\n") catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to write key file $out_path")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out("Generated publisher key: $out_path\n  pubkey: $pubkey_hex\n  fingerprint: $fp\n") catch { _ => () }
+    0u8
+}
+
+priv fn cmd_publish(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client } {
+    let .Some(server) = flag_value(args, "--server") else {
+        std.sys.Stdio.eprintln("error: missing --server URL")
+        return 2u8
+    }
+    let .Some(key_path) = flag_value(args, "--key") else {
+        std.sys.Stdio.eprintln("error: missing --key PATH")
+        return 2u8
+    }
+    let .Some(manifest_path) = flag_value(args, "--manifest") else {
+        std.sys.Stdio.eprintln("error: missing --manifest PATH")
+        return 2u8
+    }
+    let .Some(apk_path) = flag_value(args, "--apk") else {
+        std.sys.Stdio.eprintln("error: missing --apk PATH")
+        return 2u8
+    }
+    let pkg_path = flag_value(args, "--package") ?? "package.blood"
+
+    let key_text = std.sys.Fs.read_text(key_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to read key $key_path")
+            return 1u8
+        }
+    }
+    let key = std.json.decode<PublisherKeyFile>(key_text) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: invalid publisher key JSON")
+            return 1u8
+        }
+    }
+
+    let manifest_text = std.sys.Fs.read_text(manifest_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to read manifest $manifest_path")
+            return 1u8
+        }
+    }
+    let manifest = std.json.decode<AppManifest>(manifest_text) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: invalid bloodbank.json manifest")
+            return 1u8
+        }
+    }
+
+    let pkg_text = std.sys.Fs.read_text(pkg_path) catch {
+        _ => ""
+    }
+    let apk_bytes = std.sys.Fs.read(apk_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to read APK $apk_path")
+            return 1u8
+        }
+    }
+
+    let req_body = build_publish_request(manifest, pkg_text, apk_bytes.view_of(), key) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to sign publish request")
+            return 1u8
+        }
+    }
+
+    let clean_base = if server.ends_with("/") { server[0..server.len() - 1].clone() } else { server.clone() }
+    let url = "$clean_base/v1/publish"
+    let http_req = http.ClientRequest.post(url)
+        .with_json(req_body)
+        .with_timeout(http.ClientTimeout { total_ms: 60_000 })
+        .with_max_response_bytes(4 * 1024 * 1024)
+
+    let resp = http.Client.execute(http_req) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: HTTP publish request failed to $url")
+            return 1u8
+        }
+    }
+    let body_str = std.text.from_utf8_slice(resp.body.view_of()) catch { std.Malformed { .. } => "" }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        std.sys.Stdio.eprintln("error: server returned HTTP ${resp.status}: $body_str")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("Published OK (HTTP ${resp.status}):\n$body_str\n") catch { _ => () }
+    0u8
+}
+
+priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, http.Client } {
+    let .Some(server) = flag_value(args, "--server") else {
+        std.sys.Stdio.eprintln("error: missing --server URL")
+        return 2u8
+    }
+    let clean_base = if server.ends_with("/") { server[0..server.len() - 1].clone() } else { server.clone() }
+
+    let idx_req = http.ClientRequest.get("$clean_base/v1/index.json")
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    let sig_req = http.ClientRequest.get("$clean_base/v1/index.sig")
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+
+    let idx_resp = http.Client.execute(idx_req) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to fetch index.json")
+            return 1u8
+        }
+    }
+    let sig_resp = http.Client.execute(sig_req) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: failed to fetch index.sig")
+            return 1u8
+        }
+    }
+    if idx_resp.status != 200u16 || sig_resp.status != 200u16 {
+        std.sys.Stdio.eprintln("error: unexpected HTTP status (${idx_resp.status} / ${sig_resp.status})")
+        return 1u8
+    }
+
+    let sig_str = (std.text.from_utf8_slice(sig_resp.body.view_of()) catch { std.Malformed { .. } => "" }).trim()
+    let idx = std.json.decode_bytes<blood_bank_core.RepoIndex>(idx_resp.body.view_of()) catch {
+        _ => {
+            std.sys.Stdio.eprintln("error: malformed index.json")
+            return 1u8
+        }
+    }
+    let verified = blood_bank_core.ed25519_verify_hex(idx.repo.pubkey_hex, idx_resp.body.view_of(), sig_str)
+    let fp = blood_bank_core.key_fingerprint(idx.repo.pubkey_hex)
+    let sig_status = if verified { "VALID" } else { "INVALID" }
+    std.sys.Stdio.write_out("Repo: ${idx.repo.name} (${idx.repo.base_url})\nKey:  $fp (Ed25519 signature: $sig_status)\nApps: ${idx.apps.len()}\n") catch { _ => () }
+
+    for i in 0..idx.apps.len() {
+        let app = idx.apps[i]
+        let ver_str = match blood_bank_core.latest_release(app) {
+            .Some(r) => "v${r.version_name} (code ${r.version_code}, ${r.size_bytes} B)"
+            .None => "no releases"
+        }
+        let badges = std.text.join(app.capabilities.badges, ", ")
+        std.sys.Stdio.write_out("  - ${app.name} [${app.id}] $ver_str | caps: $badges\n") catch { _ => () }
+    }
+    if verified { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let args: Vec<str> = []
+        for i in 0..raw_args.len() {
+            args.push(raw_args[i].clone())
+        }
+        if args.is_empty() {
+            std.sys.Stdio.write_out(usage()) catch { _ => () }
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "keygen" {
+            return cmd_keygen(args)
+        }
+        let fetch_cfg = http.ClientFetchConfig.default().with_allow_http(true)
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            if cmd == "publish" {
+                return cmd_publish(args)
+            }
+            if cmd == "inspect" {
+                return cmd_inspect(args)
+            }
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd\n${usage()}")
+        2u8
+    }
 }
