@@ -1,0 +1,10 @@
+Package {
+    name: "blood_bank_db"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "blood_bank_core" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

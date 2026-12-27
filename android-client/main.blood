@@ -1,0 +1,14 @@
+namespace blood_bank_android
+
+@export("blood_bank_probe")
+pub fn probe() -> u32 {
+    1u32
+}
+
+pub fn main() -> u8 {
+    0u8
+}
+
+test "android probe returns 1" {
+    assert probe() == 1u32
+}

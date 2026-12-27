@@ -1,0 +1,12 @@
+Package {
+    name: "blood_bank_server"
+    version: "0.1.0"
+    entry: "blood_bank_server.main"
+    deps: [
+        Dep { name: "blood_bank_core" }
+        Dep { name: "blood_bank_db", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

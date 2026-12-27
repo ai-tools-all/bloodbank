@@ -1,0 +1,9 @@
+Package {
+    name: "blood_bank_cli"
+    version: "0.1.0"
+    entry: "blood_bank_cli.main"
+    deps: [
+        Dep { name: "blood_bank_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
