@@ -280,6 +280,12 @@ pub fn Droid.still_run(d: Droid, m: Java, args: [u64]) needs { Vm, std.Unsafe } 
     let _ = d.calm()
 }
 
+pub fn Droid.obj_field(d: Droid, o: u64, class: std.ffi.CStr, name: std.ffi.CStr, sig: std.ffi.CStr) -> u64 needs { Vm, std.Unsafe } {
+    let id = Vm.member(d.f(94), d.env, d.class(class), name, sig)
+    if !d.calm() || o == 0 || id == 0 { return 0 }
+    Vm.word2(d.f(95), d.env, o, id)
+}
+
 pub fn Droid.int_field(d: Droid, o: u64, class: std.ffi.CStr, name: std.ffi.CStr) -> i32 needs { Vm, std.Unsafe } {
     let id = Vm.member(d.f(94), d.env, d.class(class), name, c"I")
     if !d.calm() || o == 0 || id == 0 { return 0 }

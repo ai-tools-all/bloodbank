@@ -1,0 +1,328 @@
+/// End-to-end headless `bone.Test` suite for the Blood Bank Android Store App.
+/// Tests real Ed25519 index signature verification, search & category filtering,
+/// App Detail view, install/update/launch/uninstall `bank` host bridge calls,
+/// update detection (v1 -> v2), repo URL switching, and offline error resilience.
+namespace app
+
+priv fn test_seed() -> [u8; 32] {
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = (i + 17u64).to_u8()
+    }
+    seed
+}
+
+priv fn build_signed_fixture(counter_v2: bool) -> (str, str, str) {
+    let seed = test_seed()
+    let pub_hex = std.enc.hex_32(std.crypto.ed25519_public(seed))
+
+    let counter_releases: Vec<ApkRelease> = [
+        ApkRelease {
+            version_code: 1,
+            version_name: "1.0.0",
+            abi: "arm64-v8a",
+            min_sdk: 28,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            size_bytes: 524_288,
+            apk_url: "/v1/apks/org.bloodbank.counter/1.apk",
+            changelog: "Initial counter release",
+            published_at: 1_767_258_000,
+            blood_toolchain: "0.0.25",
+        },
+    ]
+    if counter_v2 {
+        counter_releases.push(ApkRelease {
+            version_code: 2,
+            version_name: "1.1.0",
+            abi: "arm64-v8a",
+            min_sdk: 28,
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            size_bytes: 614_400,
+            apk_url: "/v1/apks/org.bloodbank.counter/2.apk",
+            changelog: "Added haptic feedback and reset shortcut",
+            published_at: 1_767_344_400,
+            blood_toolchain: "0.0.25",
+        })
+    }
+
+    let idx = RepoIndex {
+        format_version: 1,
+        repo: RepoMeta {
+            name: "Official Blood Bank",
+            description: "Signed repository of native Blood Android apps",
+            base_url: "http://10.0.2.2:8787",
+            pubkey_hex: pub_hex.clone(),
+            updated_at: 1_767_344_400,
+        },
+        apps: [
+            AppListing {
+                id: "org.bloodbank.counter",
+                name: "Blood Counter",
+                summary: "Zero-overhead native tally counter",
+                description: "A crisp native Blood counter app with zero external runtime.",
+                author: "Blood Bank",
+                license: "MIT",
+                category: "Utilities",
+                source_url: "https://github.com/bloodbank/counter",
+                publisher_pubkey: pub_hex.clone(),
+                capabilities: CapabilityAudit {
+                    caps: [],
+                    unrestricted: false,
+                    uses_ffi: false,
+                    uses_callbacks: false,
+                    badges: ["Pure Blood (No Host Caps)"],
+                },
+                releases: move counter_releases,
+            },
+            AppListing {
+                id: "org.bloodbank.chat",
+                name: "Blood Relay",
+                summary: "Encrypted LAN chat over sockets",
+                description: "Peer-to-peer messaging built in Blood.",
+                author: "Blood Bank",
+                license: "Apache-2.0",
+                category: "Communication",
+                source_url: "https://github.com/bloodbank/relay",
+                publisher_pubkey: pub_hex.clone(),
+                capabilities: CapabilityAudit {
+                    caps: ["Net", "Clock"],
+                    unrestricted: false,
+                    uses_ffi: true,
+                    uses_callbacks: false,
+                    badges: ["Network", "Clock", "Native FFI"],
+                },
+                releases: [
+                    ApkRelease {
+                        version_code: 1,
+                        version_name: "0.4.0",
+                        abi: "arm64-v8a",
+                        min_sdk: 28,
+                        sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                        size_bytes: 1_572_864,
+                        apk_url: "/v1/apks/org.bloodbank.chat/1.apk",
+                        changelog: "First preview of encrypted LAN rooms",
+                        published_at: 1_767_258_000,
+                        blood_toolchain: "0.0.25",
+                    },
+                ],
+            },
+        ],
+    }
+
+    let json_text = std.json.encode<RepoIndex>(idx)
+    let bytes = std.bytes.of_str(json_text)
+    let sig_hex = std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed, bytes.view_of()))
+    (json_text, sig_hex, pub_hex)
+}
+
+priv fn open_android_store() -> bone.Test<State, Msg> {
+    let env = bone.Env { platform: .Android, width: 412.0, height: 915.0, scale: 2.625, top: 24.0, bottom: 24.0 }
+    let t = bone.Test.open_in<State, Msg>(State {}, env, draw, on)
+    // Fire `v.on_open(.RefreshAll)` timer
+    t.wait(1.0)
+    t
+}
+
+test "store loads index, verifies Ed25519 signature, and displays fingerprint" {
+    let (json_text, sig_hex, pub_hex) = build_signed_fixture(false)
+    let t = open_android_store()
+
+    assert t.app.state.fetching_index
+    assert t.app.state.fetching_sig
+    assert t.app.state.fetching_installed
+
+    // Reply to index.json, index.sig, and bank.list_installed
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[]")
+
+    assert t.app.state.sig_status == .Verified
+    assert t.app.state.fingerprint == key_fingerprint(pub_hex)
+    assert t.app.state.apps.len() == 2
+    assert t.text("root/home/tabs/0/discover/controls/status_row/sig_pill").contains("Signed")
+    assert t.text("root/home/tabs/0/discover/controls/status_row/sig_pill").contains(t.app.state.fingerprint)
+    assert t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.counter")
+    assert t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.chat")
+}
+
+test "tampered index fails Ed25519 verification and blocks install" {
+    let (json_text, sig_hex, _) = build_signed_fixture(false)
+    let t = open_android_store()
+
+    // Tamper with index.json bytes so signature must fail
+    let tampered = json_text.replace("Blood Counter", "Evil Counter")
+    t.reply("http", 200, tampered)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[]")
+
+    assert t.app.state.sig_status == .Invalid
+    assert t.text("root/home/tabs/0/discover/controls/status_row/sig_pill").contains("INVALID")
+
+    // Open detail and attempt install: must be blocked without invoking bank.install_apk
+    t.tap("root/home/tabs/0/discover/feed/app_org.bloodbank.counter")
+    t.tap("root/detail/body/hero/actions/install")
+    assert t.called("bank", "install_apk") == ""
+    assert t.app.state.op_is_error
+    assert t.app.state.op_status.contains("Blocked")
+}
+
+test "search and category chips filter apps accurately" {
+    let (json_text, sig_hex, _) = build_signed_fixture(false)
+    let t = open_android_store()
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[]")
+
+    // Filter by search text
+    t.type_text("root/home/tabs/0/discover/controls/search", "relay")
+    assert !t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.counter")
+    assert t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.chat")
+
+    // Clear search and filter by category Utilities (index 1)
+    t.type_text("root/home/tabs/0/discover/controls/search", "")
+    t.tap("root/home/tabs/0/discover/controls/chips/cat_1")
+    assert t.app.state.category == "Utilities"
+    assert t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.counter")
+    assert !t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.chat")
+
+    // Switch back to All (index 0)
+    t.tap("root/home/tabs/0/discover/controls/chips/cat_0")
+    assert t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.counter")
+    assert t.has("root/home/tabs/0/discover/feed/app_org.bloodbank.chat")
+}
+
+test "open app detail, inspect capability audit, install app, then launch and uninstall" {
+    let (json_text, sig_hex, _) = build_signed_fixture(false)
+    let t = open_android_store()
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[]")
+
+    // Tap Blood Counter card to open Detail screen
+    t.tap("root/home/tabs/0/discover/feed/app_org.bloodbank.counter")
+    assert t.app.state.selected_app_id == "org.bloodbank.counter"
+    assert t.text("root/detail/body/audit_card/title") == "Blood Capability Audit"
+    assert t.text("root/detail/body/audit_card/summary").contains("Pure Blood")
+    assert t.has("root/detail/body/hero/actions/install")
+
+    // Tap Install -> dispatches bank.install_apk with full URL + sha256
+    t.tap("root/detail/body/hero/actions/install")
+    let install_args = t.called("bank", "install_apk")
+    assert install_args.contains("org.bloodbank.counter")
+    assert install_args.contains("http://10.0.2.2:8787/v1/apks/org.bloodbank.counter/1.apk")
+    assert install_args.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert t.app.state.op_status == "Downloading & verifying SHA-256..."
+
+    // Host completes install
+    t.reply("bank", 200, "installed")
+    assert t.app.state.op_status == "Installed!"
+    // Store also re-queries installed apps after install
+    t.reply("bank", 200, "[{\"id\":\"org.bloodbank.counter\",\"version_code\":1,\"version_name\":\"1.0.0\"}]")
+    assert t.has("root/detail/body/hero/actions/installed_row/open")
+    assert t.has("root/detail/body/hero/actions/installed_row/uninstall")
+
+    // Tap Open -> dispatches bank.launch
+    t.tap("root/detail/body/hero/actions/installed_row/open")
+    assert t.called("bank", "launch") == "[\"org.bloodbank.counter\"]"
+    t.reply("bank", 200, "launched")
+    assert t.app.state.op_status == "Launched"
+
+    // Tap Uninstall -> dispatches bank.uninstall
+    t.tap("root/detail/body/hero/actions/installed_row/uninstall")
+    assert t.called("bank", "uninstall") == "[\"org.bloodbank.counter\"]"
+    t.reply("bank", 200, "uninstalled")
+    t.reply("bank", 200, "[]")
+    assert t.app.state.op_status == "Uninstalled"
+    assert t.has("root/detail/body/hero/actions/install")
+
+    // Back closes Detail
+    t.back()
+    assert t.app.state.selected_app_id == ""
+}
+
+test "update detection v1 -> v2 shows diff, changelog, and triggers update" {
+    let (json_text, sig_hex, _) = build_signed_fixture(true)
+    let t = open_android_store()
+
+    // Device has v1.0.0 (version_code 1) installed, index has v1.1.0 (version_code 2)
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[{\"id\":\"org.bloodbank.counter\",\"version_code\":1,\"version_name\":\"1.0.0\"}]")
+
+    let updates = compute_updates(t.app.state.apps, t.app.state.installed)
+    assert updates.len() == 1
+    assert updates[0].installed_version_code == 1
+    assert updates[0].latest_version_code == 2
+
+    // Switch to Updates tab (tab index 2)
+    t.tap("root/home/tabs/~tab2")
+    assert t.app.state.tab == 2
+    assert t.text("root/home/tabs/2/updates/list/upd_org.bloodbank.counter/head/meta/diff").contains("v1.0.0 -> v1.1.0")
+    assert t.text("root/home/tabs/2/updates/list/upd_org.bloodbank.counter/changelog").contains("haptic feedback")
+
+    // Trigger Update
+    t.tap("root/home/tabs/2/updates/list/upd_org.bloodbank.counter/head/update")
+    let args = t.called("bank", "install_apk")
+    assert args.contains("/v1/apks/org.bloodbank.counter/2.apk")
+    assert args.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    t.reply("bank", 200, "installed")
+    t.reply("bank", 200, "[{\"id\":\"org.bloodbank.counter\",\"version_code\":2,\"version_name\":\"1.1.0\"}]")
+    assert compute_updates(t.app.state.apps, t.app.state.installed).is_empty()
+}
+
+test "repos tab updates repo URL and refreshes index" {
+    let (json_text, sig_hex, _) = build_signed_fixture(false)
+    let t = open_android_store()
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[]")
+
+    // Switch to Repos tab (tab index 3)
+    t.tap("root/home/tabs/~tab3")
+    assert t.app.state.tab == 3
+    assert t.text("root/home/tabs/3/repos/body/active_card/top/sig_badge") == "VERIFIED"
+
+    // Change repo URL and tap Save & Refresh
+    t.type_text("root/home/tabs/3/repos/body/edit_card/repo_url", "http://192.168.1.50:8787/")
+    t.tap("root/home/tabs/3/repos/body/edit_card/save_refresh")
+
+    assert t.app.state.repo_url == "http://192.168.1.50:8787"
+    assert t.called("http", "fetch").contains("http://192.168.1.50:8787/v1/")
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[]")
+    assert t.app.state.sig_status == .Verified
+}
+
+test "offline network error displays error cleanly without crashing" {
+    let t = open_android_store()
+    t.fail_fetch(.Offline)
+    t.fail_fetch(.Offline)
+    t.reply("bank", 200, "[]")
+
+    assert t.app.state.sig_status == .Unverified
+    assert t.app.state.load_error.contains("offline")
+    assert t.has("root/home/tabs/0/discover/err_banner")
+}
+
+test "installed tab shows installed apps, dark mode renders cleanly, and wander fuzz passes" {
+    let (json_text, sig_hex, _) = build_signed_fixture(true)
+    let env = bone.Env { platform: .Android, width: 412.0, height: 915.0, scale: 2.625, dark: true, top: 24.0, bottom: 24.0 }
+    let t = bone.Test.open_in<State, Msg>(State {}, env, draw, on)
+    t.wait(1.0)
+    t.reply("http", 200, json_text)
+    t.reply("http", 200, sig_hex)
+    t.reply("bank", 200, "[{\"id\":\"org.bloodbank.counter\",\"version_code\":1,\"version_name\":\"1.0.0\"}]")
+
+    // Switch to Installed tab (tab index 1) and quick-launch
+    t.tap("root/home/tabs/~tab1")
+    assert t.app.state.tab == 1
+    assert t.has("root/home/tabs/1/installed/list/inst_org.bloodbank.counter")
+    t.tap("root/home/tabs/1/installed/list/inst_org.bloodbank.counter/top/open")
+    assert t.called("bank", "launch") == "[\"org.bloodbank.counter\"]"
+    t.reply("bank", 200, "launched")
+
+    // Fuzz navigation, dark/light toggles, orientation flips, and key uniqueness
+    t.wander(30, 7)
+}

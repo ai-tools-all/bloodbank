@@ -1,0 +1,308 @@
+/// Android PackageManager / PackageInstaller JNI bridge for the Blood Bank Store app (`module == "bank"`).
+/// Supports:
+/// - `bank.list_installed` -> JSON array of non-system installed apps `[{"id","version_code","version_name"}]`
+/// - `bank.install_apk`    -> download APK on worker thread, verify SHA-256, commit PackageInstaller session
+/// - `bank.launch`         -> launch installed app via `PackageManager.getLaunchIntentForPackage`
+/// - `bank.uninstall`      -> open system uninstall prompt via `ACTION_DELETE`
+namespace bone
+
+pub const AT_BANK_DONE: u32 = 2401
+pub const AT_BANK_WORK: u32 = 2490
+
+priv const BANK_PM: Java = Java { at: 2400, on: c"android/content/Context", name: c"getPackageManager", sig: c"()Landroid/content/pm/PackageManager;" }
+priv const BANK_PACKAGES: Java = Java { at: 2401, on: c"android/content/pm/PackageManager", name: c"getInstalledPackages", sig: c"(I)Ljava/util/List;" }
+priv const BANK_LIST_SIZE: Java = Java { at: 2402, on: c"java/util/List", name: c"size", sig: c"()I" }
+priv const BANK_LIST_GET: Java = Java { at: 2403, on: c"java/util/List", name: c"get", sig: c"(I)Ljava/lang/Object;" }
+priv const BANK_VER_CODE: Java = Java { at: 2404, on: c"android/content/pm/PackageInfo", name: c"getLongVersionCode", sig: c"()J" }
+priv const BANK_LAUNCH_INTENT: Java = Java { at: 2405, on: c"android/content/pm/PackageManager", name: c"getLaunchIntentForPackage", sig: c"(Ljava/lang/String;)Landroid/content/Intent;" }
+priv const BANK_CAN_INSTALL: Java = Java { at: 2406, on: c"android/content/pm/PackageManager", name: c"canRequestPackageInstalls", sig: c"()Z" }
+priv const BANK_INSTALLER: Java = Java { at: 2407, on: c"android/content/pm/PackageManager", name: c"getPackageInstaller", sig: c"()Landroid/content/pm/PackageInstaller;" }
+priv const BANK_NEW_PARAMS: Java = Java { at: 2408, on: c"android/content/pm/PackageInstaller$$SessionParams", name: c"<init>", sig: c"(I)V" }
+priv const BANK_SET_PKG: Java = Java { at: 2409, on: c"android/content/pm/PackageInstaller$$SessionParams", name: c"setAppPackageName", sig: c"(Ljava/lang/String;)V" }
+priv const BANK_CREATE_SESS: Java = Java { at: 2410, on: c"android/content/pm/PackageInstaller", name: c"createSession", sig: c"(Landroid/content/pm/PackageInstaller$$SessionParams;)I" }
+priv const BANK_OPEN_SESS: Java = Java { at: 2411, on: c"android/content/pm/PackageInstaller", name: c"openSession", sig: c"(I)Landroid/content/pm/PackageInstaller$$Session;" }
+priv const BANK_OPEN_WRITE: Java = Java { at: 2412, on: c"android/content/pm/PackageInstaller$$Session", name: c"openWrite", sig: c"(Ljava/lang/String;JJ)Ljava/io/OutputStream;" }
+priv const BANK_FSYNC: Java = Java { at: 2413, on: c"android/content/pm/PackageInstaller$$Session", name: c"fsync", sig: c"(Ljava/io/OutputStream;)V" }
+priv const BANK_COMMIT: Java = Java { at: 2414, on: c"android/content/pm/PackageInstaller$$Session", name: c"commit", sig: c"(Landroid/content/IntentSender;)V" }
+priv const BANK_CLOSE_SESS: Java = Java { at: 2415, on: c"android/content/pm/PackageInstaller$$Session", name: c"close", sig: c"()V" }
+priv const BANK_NEW_INTENT_CLS: Java = Java { at: 2416, on: c"android/content/Intent", name: c"<init>", sig: c"(Landroid/content/Context;Ljava/lang/Class;)V" }
+priv const BANK_SET_ACTION: Java = Java { at: 2417, on: c"android/content/Intent", name: c"setAction", sig: c"(Ljava/lang/String;)Landroid/content/Intent;" }
+priv const BANK_GET_ACTION: Java = Java { at: 2418, on: c"android/content/Intent", name: c"getAction", sig: c"()Ljava/lang/String;" }
+priv const BANK_INT_EXTRA: Java = Java { at: 2419, on: c"android/content/Intent", name: c"getIntExtra", sig: c"(Ljava/lang/String;I)I" }
+priv const BANK_PARCEL_EXTRA: Java = Java { at: 2420, on: c"android/content/Intent", name: c"getParcelableExtra", sig: c"(Ljava/lang/String;)Landroid/os/Parcelable;" }
+priv const BANK_PI_ACT: Java = Java { at: 2421, on: c"android/app/PendingIntent", name: c"getActivity", sig: c"(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;" }
+priv const BANK_SENDER: Java = Java { at: 2422, on: c"android/app/PendingIntent", name: c"getIntentSender", sig: c"()Landroid/content/IntentSender;" }
+priv const BANK_DIGEST: Java = Java { at: 2423, on: c"java/security/MessageDigest", name: c"getInstance", sig: c"(Ljava/lang/String;)Ljava/security/MessageDigest;" }
+priv const BANK_DIGEST_DO: Java = Java { at: 2424, on: c"java/security/MessageDigest", name: c"digest", sig: c"([B)[B" }
+priv const BANK_PKG_NAME: Java = Java { at: 2425, on: c"android/content/Context", name: c"getPackageName", sig: c"()Ljava/lang/String;" }
+priv const BANK_GET_CLASS: Java = Java { at: 2426, on: c"java/lang/Object", name: c"getClass", sig: c"()Ljava/lang/Class;" }
+priv const BANK_ADD_FLAGS: Java = Java { at: 2427, on: c"android/content/Intent", name: c"addFlags", sig: c"(I)Landroid/content/Intent;" }
+
+priv const BANK_INSTALL_ACTION: str = "org.bloodbank.INSTALL_STATUS"
+priv const BANK_MAX_APK_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+priv struct BankWork {
+    token: u64
+    app_id: u64
+    url: u64
+    sha: u64
+    ok: u64
+    msg: u64
+}
+
+
+priv fn bank_json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b >= 32u8 {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn Droid.bank_list_installed_json(d: Droid) -> str needs { Vm, std.Unsafe } {
+    d.frame()
+    let me = d.get(D_ACTIVITY)
+    let pm = d.obj(me, BANK_PM, [0])
+    if pm == 0 {
+        d.end_frame()
+        return "[]"
+    }
+    let list = d.obj(pm, BANK_PACKAGES, [ji(0)])
+    if list == 0 {
+        d.end_frame()
+        return "[]"
+    }
+    let count = d.int(list, BANK_LIST_SIZE, [0])
+    let out = "["
+    let wrote: u64 = 0
+    for i in 0..count.to_u64() {
+        d.frame()
+        let info = d.obj(list, BANK_LIST_GET, [ji(i.to_i32())])
+        if info != 0 {
+            let app_info = d.obj_field(info, c"android/content/pm/PackageInfo", c"applicationInfo", c"Landroid/content/pm/ApplicationInfo;")
+            let flags = if app_info != 0 { d.int_field(app_info, c"android/content/pm/ApplicationInfo", c"flags") } else { 0 }
+            // Skip system apps (FLAG_SYSTEM = 1)
+            if (flags & 1) == 0 {
+                let pkg_obj = d.obj_field(info, c"android/content/pm/PackageInfo", c"packageName", c"Ljava/lang/String;")
+                let ver_obj = d.obj_field(info, c"android/content/pm/PackageInfo", c"versionName", c"Ljava/lang/String;")
+                let pkg = d.str(pkg_obj)
+                let vname = d.str(ver_obj)
+                let vcode = d.long(info, BANK_VER_CODE, [0])
+                if !pkg.is_empty() && vcode > 0 {
+                    if wrote > 0 { out.push(",") }
+                    let epkg = bank_json_escape(pkg)
+                    let ev = bank_json_escape(vname)
+                    out.push("{\"id\":\"$epkg\",\"version_code\":$vcode,\"version_name\":\"$ev\"}")
+                    wrote += 1
+                }
+            }
+        }
+        d.end_frame()
+    }
+    out.push("]")
+    d.end_frame()
+    out
+}
+
+/// Handle `v.call(..., "bank", method, args)` on the Android main thread.
+pub fn DroidHost.bank_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method: str, args: str) -> Did needs { Vm, std.Unsafe } {
+    let d = h.d
+    let texts = list_words(args)
+    let me = d.get(D_ACTIVITY)
+    if method == "list_installed" {
+        let json = d.bank_list_installed_json()
+        if token != 0 { reply_later(mut h.replies, token, true, json) }
+        return .Later
+    }
+    if method == "launch" {
+        if texts.is_empty() {
+            if token != 0 { reply_later(mut h.replies, token, false, "missing_app_id") }
+            return .Later
+        }
+        let pm = d.obj(me, BANK_PM, [0])
+        let intent = d.obj(pm, BANK_LAUNCH_INTENT, [d.words(texts[0])])
+        if intent == 0 {
+            if token != 0 { reply_later(mut h.replies, token, false, "not_launchable") }
+            return .Later
+        }
+        let _ = d.obj(intent, BANK_ADD_FLAGS, [ji(0x1000_0000)])
+        d.run(me, GO, [intent])
+        if token != 0 { reply_later(mut h.replies, token, true, "launched") }
+        return .Later
+    }
+    if method == "uninstall" {
+        if texts.is_empty() {
+            if token != 0 { reply_later(mut h.replies, token, false, "missing_app_id") }
+            return .Later
+        }
+        let go = d.make(NEW_INTENT, [d.words("android.intent.action.DELETE")])
+        let _ = d.obj(go, INTENT_DATA, [d.still(URI, [d.words("package:${texts[0]}")])])
+        d.run(me, GO, [go])
+        if token != 0 { reply_later(mut h.replies, token, true, "prompted") }
+        return .Later
+    }
+    if method == "install_apk" {
+        if texts.len() < 3 {
+            if token != 0 { reply_later(mut h.replies, token, false, "invalid_args") }
+            return .Later
+        }
+        let pm = d.obj(me, BANK_PM, [0])
+        let can_install = d.yes(pm, BANK_CAN_INSTALL, [0])
+        if !can_install {
+            let my_pkg = d.str(d.obj(me, BANK_PKG_NAME, [0]))
+            let go = d.make(NEW_INTENT, [d.words("android.settings.MANAGE_UNKNOWN_APP_SOURCES")])
+            let _ = d.obj(go, INTENT_DATA, [d.still(URI, [d.words("package:$my_pkg")])])
+            d.run(me, GO, [go])
+            if token != 0 { reply_later(mut h.replies, token, false, "allow_unknown_sources") }
+            return .Later
+        }
+        let at = Vm.room(6, 8)
+        let job = BankWork {
+            token: token.to_u64(),
+            app_id: d.hold(d.words(texts[0])),
+            url: d.hold(d.words(texts[1])),
+            sha: d.hold(d.words(texts[2])),
+            ok: 0,
+            msg: 0,
+        }
+        std.ffi.MutPtr.from_raw<BankWork>(at).write(job)
+        d.net_do(AT_BANK_WORK, at)
+        return .Later
+    }
+    .Unknown
+}
+
+priv fn Droid.bank_install_on_worker(d: Droid, app_id: str, url: str, expected_sha: str) -> (bool, str) needs { Vm, std.Unsafe } {
+    let a = d.net_fetch(NetAsk {
+        url: url.clone(),
+        timeout: 60.0,
+        most: BANK_MAX_APK_BYTES,
+        headers: [("Cache-Control", "no-cache")],
+    }, 0)
+    if a.status < 200 || a.status >= 300 || a.bytes == 0 {
+        return (false, "download_failed")
+    }
+    let apk_len = d.count_bytes(a.bytes)
+    if apk_len == 0 {
+        return (false, "download_failed")
+    }
+
+    // Verify SHA-256 against the signed catalog digest before touching PackageInstaller.
+    let md = d.still(BANK_DIGEST, [d.words("SHA-256")])
+    let digest_obj = d.obj(md, BANK_DIGEST_DO, [a.bytes])
+    let sum_bytes = d.read_bytes(digest_obj, 32)
+    let actual_sha = std.enc.hex_str(sum_bytes.view_of())
+    if actual_sha != expected_sha {
+        return (false, "sha256_mismatch")
+    }
+
+    let me = d.get(D_ACTIVITY)
+    let pm = d.obj(me, BANK_PM, [0])
+    let installer = d.obj(pm, BANK_INSTALLER, [0])
+    if installer == 0 {
+        return (false, "install_failed")
+    }
+
+    // MODE_FULL_INSTALL = 1
+    let params = d.make(BANK_NEW_PARAMS, [ji(1)])
+    d.run(params, BANK_SET_PKG, [d.words(app_id)])
+    let fault: u64 = 0
+    let sess_id_u = d.attempt(installer, BANK_CREATE_SESS, JAVA_INT, [params], mut fault)
+    if fault != 0 {
+        d.let_go(fault)
+        return (false, "install_failed")
+    }
+    let sess_id = (sess_id_u & 0xFFFF_FFFF).to_u32().to_i32()
+    let sess = d.attempt(installer, BANK_OPEN_SESS, JAVA_OBJECT, [ji(sess_id)], mut fault)
+    if fault != 0 || sess == 0 {
+        if fault != 0 { d.let_go(fault) }
+        return (false, "install_failed")
+    }
+
+    let out = d.attempt(sess, BANK_OPEN_WRITE, JAVA_OBJECT, [d.words("base.apk"), 0, apk_len], mut fault)
+    if fault == 0 && out != 0 {
+        let _ = d.attempt(out, OUT_WRITE, JAVA_NOTHING, [a.bytes], mut fault)
+        if fault == 0 { let _ = d.attempt(sess, BANK_FSYNC, JAVA_NOTHING, [out], mut fault) }
+        let _ = d.attempt(out, OUT_CLOSE, JAVA_NOTHING, [0], mut fault)
+    }
+    if fault != 0 {
+        d.let_go(fault)
+        d.run(sess, BANK_CLOSE_SESS, [0])
+        return (false, "install_failed")
+    }
+
+    let my_cls = d.obj(me, BANK_GET_CLASS, [0])
+    let cb_intent = d.make(BANK_NEW_INTENT_CLS, [me, my_cls])
+    let _ = d.obj(cb_intent, BANK_SET_ACTION, [d.words(BANK_INSTALL_ACTION)])
+    // FLAG_UPDATE_CURRENT (0x08000000) | FLAG_MUTABLE (0x02000000 on SDK >= 31)
+    let pi_flags: i32 = if d.get(D_SDK) >= 31 { 0x0A00_0000 } else { 0x0800_0000 }
+    let pi = d.still(BANK_PI_ACT, [me, ji(sess_id), cb_intent, ji(pi_flags)])
+    let sender = d.obj(pi, BANK_SENDER, [0])
+    if sender == 0 {
+        d.run(sess, BANK_CLOSE_SESS, [0])
+        return (false, "install_failed")
+    }
+
+    let _ = d.attempt(sess, BANK_COMMIT, JAVA_NOTHING, [sender], mut fault)
+    d.run(sess, BANK_CLOSE_SESS, [0])
+    if fault != 0 {
+        d.let_go(fault)
+        return (false, "install_failed")
+    }
+    (true, "prompted")
+}
+
+/// Runs on the background worker thread pool (`AT_BANK_WORK`).
+pub fn Droid.bank_work(d: Droid, kind: u32, at: u64) needs { Vm, std.Unsafe } {
+    if kind != AT_BANK_WORK { return }
+    d.frame()
+    let j = std.ffi.MutPtr.from_raw<BankWork>(at).read()
+    let (ok, msg) = d.bank_install_on_worker(d.str(j.app_id), d.str(j.url), d.str(j.sha))
+    j.ok = if ok { 1 } else { 0 }
+    j.msg = d.hold(d.words(msg))
+    std.ffi.MutPtr.from_raw<BankWork>(at).write(j)
+    d.later(AT_BANK_DONE, at, 0)
+    d.end_frame()
+}
+
+/// Runs on the main thread when a worker job finishes (`AT_BANK_DONE`).
+pub fn DroidHost.bank_event<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire, what: u32, about: u64) -> bool needs { Vm, std.Unsafe } {
+    if what != AT_BANK_DONE { return false }
+    let d = h.d
+    let j = std.ffi.MutPtr.from_raw<BankWork>(about).read()
+    Vm.give_back(about)
+    let msg = d.str(j.msg)
+    for held in [j.app_id, j.url, j.sha, j.msg] { d.let_go(held) }
+    if j.token != 0 {
+        let ok = j.ok != 0
+        say_reply(mut w, j.token.to_u32(), ok, if ok { 200 } else { 0 }, msg)
+        return true
+    }
+    false
+}
+
+/// Handles `PackageInstaller` status callbacks delivered to `bone.Main.onNewIntent`.
+pub fn DroidHost.bank_intent<S, Msg>(mut h: DroidHost<S, Msg>, mut _w: Wire, intent: u64) needs { Vm, std.Unsafe } {
+    if intent == 0 { return }
+    let d = h.d
+    let action = d.str(d.obj(intent, BANK_GET_ACTION, [0]))
+    if action != BANK_INSTALL_ACTION { return }
+    // PackageInstaller.STATUS_PENDING_USER_ACTION == -1
+    let status = d.int(intent, BANK_INT_EXTRA, [d.words("android.content.pm.extra.STATUS"), ji(1)])
+    if status == -1 {
+        let confirm = d.obj(intent, BANK_PARCEL_EXTRA, [d.words("android.intent.extra.INTENT")])
+        if confirm != 0 {
+            d.run(d.get(D_ACTIVITY), GO, [confirm])
+        }
+    }
+}

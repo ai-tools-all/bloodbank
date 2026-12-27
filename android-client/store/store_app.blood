@@ -1,0 +1,1563 @@
+/// Blood Bank Android Store App (`org.bloodbank.store`)
+/// Built in pure Blood on `bone` with Ed25519 index verification, Blood Capability Audit badges,
+/// update detection, and Android package-manager integration via `v.call(..., "bank", ...)`.
+namespace app
+
+/// Silent audio stub required by `runtime/droid/droid.blood`.
+pub struct Sound {}
+
+pub fn Sound.new() -> Sound { Sound {} }
+
+pub fn Sound.step(mut s: Sound, knobs: [f32; 64]) -> (f32, f32) {
+    let _ = s
+    let _ = knobs
+    (0.0f32, 0.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// Wire-compatible Blood Bank Domain Models (matches `blood_bank_core`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct CapabilityAudit {
+    pub caps: Vec<str> = []
+    pub unrestricted: bool = false
+    pub uses_ffi: bool = false
+    pub uses_callbacks: bool = false
+    pub badges: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApkRelease {
+    pub version_code: u64 = 0
+    pub version_name: str = ""
+    pub abi: str = "arm64-v8a"
+    pub min_sdk: u32 = 28
+    pub sha256: str = ""
+    pub size_bytes: u64 = 0
+    pub apk_url: str = ""
+    pub changelog: str = ""
+    pub published_at: i64 = 0
+    pub blood_toolchain: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppListing {
+    pub id: str = ""
+    pub name: str = ""
+    pub summary: str = ""
+    pub description: str = ""
+    pub author: str = ""
+    pub license: str = ""
+    pub category: str = ""
+    pub source_url: str = ""
+    pub publisher_pubkey: str = ""
+    pub capabilities: CapabilityAudit = CapabilityAudit {}
+    pub releases: Vec<ApkRelease> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RepoMeta {
+    pub name: str = ""
+    pub description: str = ""
+    pub base_url: str = ""
+    pub pubkey_hex: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RepoIndex {
+    pub format_version: u32 = 1
+    pub repo: RepoMeta = RepoMeta {}
+    pub apps: Vec<AppListing> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstalledApp {
+    pub id: str = ""
+    pub version_code: u64 = 0
+    pub version_name: str = ""
+}
+
+@derive(Eq, Show)
+pub struct UpdateItem {
+    pub app_id: str
+    pub app_name: str
+    pub installed_version_code: u64
+    pub installed_version_name: str
+    pub latest_version_code: u64
+    pub latest_version_name: str
+    pub apk_url: str
+    pub sha256: str
+    pub size_bytes: u64
+    pub changelog: str
+}
+
+// ---------------------------------------------------------------------------
+// Store State & Messages
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_REPO_URL: str = "http://10.0.2.2:8787"
+
+@derive(Copy, Eq, Show)
+pub enum SigStatus {
+    Unverified
+    Pending
+    Verified
+    Invalid
+}
+
+@derive(Copy, Eq, Show)
+pub enum BankOpKind {
+    Install
+    Update
+    Launch
+    Uninstall
+}
+
+@derive(Eq, Show)
+pub struct BankOp {
+    pub seq: u64
+    pub kind: BankOpKind
+    pub app_id: str
+    pub method: str
+    pub args: str
+    pub version_code: u64 = 0
+    pub version_name: str = ""
+}
+
+pub struct State {
+    pub repo_url: str = "http://10.0.2.2:8787"
+    pub repo_input: str = "http://10.0.2.2:8787"
+    pub tab: u64 = 0
+    pub search: str = ""
+    pub category: str = "All"
+    pub selected_app_id: str = ""
+
+    // Repo index & signature state
+    pub refresh_seq: u64 = 0
+    pub fetching_index: bool = false
+    pub fetching_sig: bool = false
+    pub index_raw: str = ""
+    pub sig_hex: str = ""
+    pub has_index_raw: bool = false
+    pub has_sig_hex: bool = false
+    pub repo: RepoMeta = RepoMeta {}
+    pub apps: Vec<AppListing> = []
+    pub sig_status: SigStatus = .Unverified
+    pub fingerprint: str = ""
+    pub load_error: str = ""
+
+    // Installed apps & OS package manager bridge (`bank` module)
+    pub installed_seq: u64 = 0
+    pub fetching_installed: bool = false
+    pub installed: Vec<InstalledApp> = []
+    pub op_seq: u64 = 0
+    pub pending_op: Option<BankOp> = .None
+    pub op_app_id: str = ""
+    pub op_status: str = ""
+    pub op_is_error: bool = false
+}
+
+@derive(Eq)
+pub enum Msg {
+    RefreshAll
+    RefreshInstalled
+    IndexReply(bone.NetWhy, u32, str)
+    SigReply(bone.NetWhy, u32, str)
+    InstalledReply(bool, u32, str)
+    BankOpReply(bool, u32, str)
+    SelectTab(u64)
+    SetSearch(str)
+    SetCategory(str)
+    OpenDetail(str)
+    CloseDetail
+    InstallApp(str)
+    LaunchApp(str)
+    UninstallApp(str)
+    SetRepoInput(str)
+    SaveAndRefreshRepo
+}
+
+// ---------------------------------------------------------------------------
+// Pure Crypto, Verification, Search, and Update Logic
+// ---------------------------------------------------------------------------
+
+/// Verify a 128-char lowercase hex Ed25519 signature over `message` against a 64-char hex pubkey.
+pub fn ed25519_verify_hex(pubkey_hex: str, message: [u8], sig_hex: str) -> bool {
+    let pk = pubkey_hex.trim()
+    let sh = sig_hex.trim()
+    if pk.len() != 64 || sh.len() != 128 {
+        return false
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let kn = std.enc.hex_decode(pk, mut key) catch { std.Malformed { .. } => return false }
+    if kn != 32 {
+        return false
+    }
+    let sig: [u8; 64] = [0u8; 64]
+    let sn = std.enc.hex_decode(sh, mut sig) catch { std.Malformed { .. } => return false }
+    if sn != 64 {
+        return false
+    }
+    std.crypto.ed25519_verify_bytes(key, message, sig) == .Valid
+}
+
+/// Short human-readable fingerprint of a repo public key (first 16 hex chars, grouped).
+pub fn key_fingerprint(pubkey_hex: str) -> str {
+    let pk = pubkey_hex.trim()
+    if pk.len() < 16 {
+        return pk.clone()
+    }
+    let p0 = pk[0..4]
+    let p1 = pk[4..8]
+    let p2 = pk[8..12]
+    let p3 = pk[12..16]
+    "$p0-$p1-$p2-$p3"
+}
+
+/// Return the highest `version_code` release of an app, if any.
+pub fn latest_release(app: AppListing) -> Option<ApkRelease> {
+    if app.releases.is_empty() {
+        return .None
+    }
+    let best: u64 = 0
+    for i in 1..app.releases.len() {
+        if app.releases[i].version_code > app.releases[best].version_code {
+            best = i
+        }
+    }
+    .Some(app.releases[best].clone())
+}
+
+/// Look up an installed app record by Android `applicationId`.
+pub fn find_installed(installed: Vec<InstalledApp>, app_id: str) -> Option<InstalledApp> {
+    for i in 0..installed.len() {
+        if installed[i].id == app_id {
+            return .Some(installed[i].clone())
+        }
+    }
+    .None
+}
+
+/// Look up an `AppListing` in the repo index by `id`.
+pub fn find_listing(apps: Vec<AppListing>, app_id: str) -> Option<AppListing> {
+    for i in 0..apps.len() {
+        if apps[i].id == app_id {
+            return .Some(apps[i].clone())
+        }
+    }
+    .None
+}
+
+/// Compute all apps where `latest.version_code > installed.version_code`.
+pub fn compute_updates(apps: Vec<AppListing>, installed: Vec<InstalledApp>) -> Vec<UpdateItem> {
+    let updates: Vec<UpdateItem> = []
+    for i in 0..installed.len() {
+        let inst = installed[i]
+        for j in 0..apps.len() {
+            let app = apps[j]
+            if app.id == inst.id {
+                if latest_release(app) is .Some(rel) {
+                    if rel.version_code > inst.version_code {
+                        updates.push(UpdateItem {
+                            app_id: app.id.clone(),
+                            app_name: app.name.clone(),
+                            installed_version_code: inst.version_code,
+                            installed_version_name: inst.version_name.clone(),
+                            latest_version_code: rel.version_code,
+                            latest_version_name: rel.version_name.clone(),
+                            apk_url: rel.apk_url.clone(),
+                            sha256: rel.sha256.clone(),
+                            size_bytes: rel.size_bytes,
+                            changelog: rel.changelog.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    updates
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Filter apps by category and case-insensitive substring query.
+pub fn filtered_app_indices(apps: Vec<AppListing>, query: str, category: str) -> Vec<u64> {
+    let q = ascii_lower(query.trim())
+    let cat = category.trim()
+    let out: Vec<u64> = []
+    for i in 0..apps.len() {
+        let a = apps[i]
+        if !cat.is_empty() && cat != "All" && a.category != cat {
+            continue
+        }
+        if q.is_empty() {
+            out.push(i)
+        } else {
+            let hay = ascii_lower("${a.name} ${a.summary} ${a.id} ${a.category} ${a.author}")
+            if hay.contains(q) {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+/// Trim trailing slashes from a repo URL.
+pub fn normalize_repo_url(raw: str) -> str {
+    let s = raw.trim()
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return DEFAULT_REPO_URL.clone()
+    }
+    s[0..end].clone()
+}
+
+/// Resolve a relative or absolute APK URL against the active repo base URL.
+pub fn resolve_apk_url(repo_url: str, apk_url: str) -> str {
+    if apk_url.starts_with("http://") || apk_url.starts_with("https://") {
+        return apk_url.clone()
+    }
+    let base = normalize_repo_url(repo_url)
+    if apk_url.starts_with("/") {
+        "$base$apk_url"
+    } else {
+        "$base/$apk_url"
+    }
+}
+
+/// Human-friendly byte size formatting (e.g., "1.4 MB", "420 KB", "800 B").
+pub fn format_bytes(size: u64) -> str {
+    if size >= 1_048_576u64 {
+        let tenths = (size * 10u64) / 1_048_576u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        "${whole}.${frac} MB"
+    } else if size >= 1024u64 {
+        let kb = size / 1024u64
+        "$kb KB"
+    } else {
+        "$size B"
+    }
+}
+
+/// Build the 1-2 character monogram label for an app icon square.
+priv fn app_monogram(name: str) -> str {
+    let t = name.trim()
+    if t.is_empty() {
+        return "B"
+    }
+    let b = t.byte(0)
+    if b >= 'a' && b <= 'z' {
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_byte(b - 32u8)
+        return out.into_str_lossy()
+    }
+    if b >= 32u8 && b < 127u8 {
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_byte(b)
+        return out.into_str_lossy()
+    }
+    "B"
+}
+
+priv fn net_error_text(why: bone.NetWhy, status: u32) -> str {
+    if status != 0 {
+        return "Server returned HTTP $status"
+    }
+    match why {
+        .Offline => "Device appears offline"
+        .Timeout => "Repository request timed out"
+        .NoHost => "Repository host not found"
+        .Refused => "Connection refused by repository"
+        .Insecure => "TLS or cleartext connection rejected"
+        .BadAddress => "Invalid repository URL"
+        .TooLarge => "Repository response too large"
+        _ => "Network request failed"
+    }
+}
+
+/// Finalize index parsing and Ed25519 signature verification once both index.json and index.sig arrive.
+priv fn finalize_index(mut s: State) {
+    if !s.has_index_raw {
+        return
+    }
+    let idx = std.json.decode<RepoIndex>(s.index_raw) catch {
+        _ => {
+            s.sig_status = .Invalid
+            s.load_error = "Malformed repository index JSON"
+            return
+        }
+    }
+    s.repo = idx.repo.clone()
+    s.fingerprint = key_fingerprint(idx.repo.pubkey_hex)
+    s.apps = idx.apps.clone()
+
+    if !s.has_sig_hex {
+        s.sig_status = if s.fetching_sig { .Pending } else { .Unverified }
+        return
+    }
+    let bytes = std.bytes.of_str(s.index_raw)
+    if ed25519_verify_hex(idx.repo.pubkey_hex, bytes.view_of(), s.sig_hex) {
+        s.sig_status = .Verified
+        s.load_error = ""
+    } else {
+        s.sig_status = .Invalid
+        s.load_error = "Ed25519 signature verification failed for index.json"
+    }
+}
+
+priv fn upsert_installed(mut installed: Vec<InstalledApp>, app_id: str, version_code: u64, version_name: str) {
+    for i in 0..installed.len() {
+        if installed[i].id == app_id {
+            installed[i] = InstalledApp {
+                id: app_id.clone(),
+                version_code,
+                version_name: version_name.clone(),
+            }
+            return
+        }
+    }
+    installed.push(InstalledApp {
+        id: app_id.clone(),
+        version_code,
+        version_name: version_name.clone(),
+    })
+}
+
+priv fn remove_installed(mut installed: Vec<InstalledApp>, app_id: str) {
+    installed.retain { item => item.id != app_id }
+}
+
+// ---------------------------------------------------------------------------
+// State Update Reducer (`app.on`)
+// ---------------------------------------------------------------------------
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
+    match move msg {
+        .RefreshAll => {
+            s.refresh_seq += 1
+            s.installed_seq += 1
+            s.fetching_index = true
+            s.fetching_sig = true
+            s.fetching_installed = true
+            s.has_index_raw = false
+            s.has_sig_hex = false
+            s.index_raw = ""
+            s.sig_hex = ""
+            s.sig_status = .Pending
+            s.load_error = ""
+        }
+        .RefreshInstalled => {
+            s.installed_seq += 1
+            s.fetching_installed = true
+        }
+        .IndexReply(why, status, body) => {
+            s.fetching_index = false
+            if status >= 200 && status < 300 && !body.is_empty() {
+                s.index_raw = move body
+                s.has_index_raw = true
+                finalize_index(mut s)
+            } else {
+                s.sig_status = .Unverified
+                s.load_error = net_error_text(why, status)
+            }
+        }
+        .SigReply(why, status, body) => {
+            s.fetching_sig = false
+            if status >= 200 && status < 300 && !body.trim().is_empty() {
+                s.sig_hex = body.trim().clone()
+                s.has_sig_hex = true
+                finalize_index(mut s)
+            } else {
+                s.has_sig_hex = false
+                if s.has_index_raw {
+                    s.sig_status = .Unverified
+                }
+                if s.load_error.is_empty() {
+                    s.load_error = "Signature fetch failed: ${net_error_text(why, status)}"
+                }
+            }
+        }
+        .InstalledReply(ok, _status, body) => {
+            s.fetching_installed = false
+            if ok && !body.trim().is_empty() {
+                let parsed = std.json.decode<Vec<InstalledApp>>(body) catch { _ => s.installed.clone() }
+                s.installed = move parsed
+            }
+        }
+        .SelectTab(idx) => {
+            s.tab = idx
+            cmds.haptic(.Select)
+        }
+        .SetSearch(text) => {
+            s.search = move text
+        }
+        .SetCategory(cat) => {
+            s.category = move cat
+            cmds.haptic(.Select)
+        }
+        .OpenDetail(app_id) => {
+            s.selected_app_id = move app_id
+            cmds.haptic(.Light)
+        }
+        .CloseDetail => {
+            s.selected_app_id = ""
+        }
+        .InstallApp(app_id) => {
+            if s.sig_status != .Verified {
+                s.op_app_id = app_id.clone()
+                s.op_status = "Blocked: repository index signature is not verified"
+                s.op_is_error = true
+                cmds.haptic(.Error)
+                return
+            }
+            let .Some(listing) = find_listing(s.apps, app_id) else { return }
+            let .Some(rel) = latest_release(listing) else { return }
+            let is_update = find_installed(s.installed, app_id).is_some()
+            let full_url = resolve_apk_url(s.repo_url, rel.apk_url)
+            let args = "[${bone.quoted(app_id)},${bone.quoted(full_url)},${bone.quoted(rel.sha256)},${bone.quoted("${rel.version_code}")}]"
+            s.op_seq += 1
+            s.op_app_id = app_id.clone()
+            s.op_is_error = false
+            s.op_status = "Downloading & verifying SHA-256..."
+            s.pending_op = .Some(BankOp {
+                seq: s.op_seq,
+                kind: if is_update { .Update } else { .Install },
+                app_id: move app_id,
+                method: "install_apk",
+                args: move args,
+                version_code: rel.version_code,
+                version_name: rel.version_name.clone(),
+            })
+            cmds.haptic(.Medium)
+        }
+        .LaunchApp(app_id) => {
+            let args = "[${bone.quoted(app_id)}]"
+            s.op_seq += 1
+            s.op_app_id = app_id.clone()
+            s.op_is_error = false
+            s.op_status = "Launching app..."
+            s.pending_op = .Some(BankOp {
+                seq: s.op_seq,
+                kind: .Launch,
+                app_id: move app_id,
+                method: "launch",
+                args: move args,
+            })
+            cmds.haptic(.Light)
+        }
+        .UninstallApp(app_id) => {
+            let args = "[${bone.quoted(app_id)}]"
+            s.op_seq += 1
+            s.op_app_id = app_id.clone()
+            s.op_is_error = false
+            s.op_status = "Requesting uninstall..."
+            s.pending_op = .Some(BankOp {
+                seq: s.op_seq,
+                kind: .Uninstall,
+                app_id: move app_id,
+                method: "uninstall",
+                args: move args,
+            })
+            cmds.haptic(.Warning)
+        }
+        .BankOpReply(ok, _status, body) => {
+            let done_op = std.mem.replace(mut s.pending_op, .None)
+            let .Some(op) = done_op else { return }
+            s.op_app_id = op.app_id.clone()
+            if ok {
+                s.op_is_error = false
+                match op.kind {
+                    .Install => {
+                        if body == "prompted" {
+                            s.op_status = "Installing... Confirm Android prompt"
+                        } else {
+                            upsert_installed(mut s.installed, op.app_id, op.version_code, op.version_name)
+                            s.op_status = "Installed!"
+                        }
+                        s.installed_seq += 1
+                        s.fetching_installed = true
+                        cmds.haptic(.Success)
+                    }
+                    .Update => {
+                        if body == "prompted" {
+                            s.op_status = "Updating... Confirm Android prompt"
+                        } else {
+                            upsert_installed(mut s.installed, op.app_id, op.version_code, op.version_name)
+                            s.op_status = "Updated to v${op.version_name}!"
+                        }
+                        s.installed_seq += 1
+                        s.fetching_installed = true
+                        cmds.haptic(.Success)
+                    }
+                    .Launch => {
+                        s.op_status = "Launched"
+                    }
+                    .Uninstall => {
+                        if body == "prompted" {
+                            s.op_status = "Confirm uninstall in Android dialog"
+                        } else {
+                            remove_installed(mut s.installed, op.app_id)
+                            s.op_status = "Uninstalled"
+                        }
+                        s.installed_seq += 1
+                        s.fetching_installed = true
+                    }
+                }
+            } else {
+                s.op_is_error = true
+                let detail = if body.trim().is_empty() { "Operation failed" } else { body.trim().clone() }
+                s.op_status = "Failed: $detail"
+                cmds.haptic(.Error)
+            }
+        }
+        .SetRepoInput(text) => {
+            s.repo_input = move text
+        }
+        .SaveAndRefreshRepo => {
+            let clean = normalize_repo_url(s.repo_input)
+            s.repo_url = clean.clone()
+            s.repo_input = clean
+            cmds.haptic(.Medium)
+            cmds.send(.RefreshAll)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BloodHeroUI-Inspired Adaptive Design Tokens
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Theme {
+    bg: bone.Color
+    surface: bone.Color
+    subtle: bone.Color
+    border: bone.Color
+    ink: bone.Color
+    muted: bone.Color
+    crimson: bone.Color
+    emerald: bone.Color
+    amber: bone.Color
+    cobalt: bone.Color
+}
+
+priv fn theme(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            bg: bone.rgb(0x0E1014),
+            surface: bone.rgb(0x171A21),
+            subtle: bone.rgb(0x222631),
+            border: bone.rgb(0x2A303E),
+            ink: bone.rgb(0xF4F6FA),
+            muted: bone.rgb(0x98A2B3),
+            crimson: bone.rgb(0xF43F5E),
+            emerald: bone.rgb(0x22C55E),
+            amber: bone.rgb(0xF59E0B),
+            cobalt: bone.rgb(0x60A5FA),
+        }
+    } else {
+        Theme {
+            bg: bone.rgb(0xF6F7F9),
+            surface: bone.WHITE,
+            subtle: bone.rgb(0xECEFF4),
+            border: bone.rgb(0xE1E5EE),
+            ink: bone.rgb(0x111318),
+            muted: bone.rgb(0x5A6272),
+            crimson: bone.rgb(0xC4122F),
+            emerald: bone.rgb(0x15803D),
+            amber: bone.rgb(0xB45309),
+            cobalt: bone.rgb(0x1D4ED8),
+        }
+    }
+}
+
+priv fn badge_color(t: Theme, badge: str) -> bone.Color {
+    if badge.contains("Pure Blood") {
+        t.emerald
+    } else if badge.contains("FFI") || badge.contains("Unrestricted") || badge.contains("Callbacks") {
+        t.amber
+    } else if badge.contains("Network") || badge.contains("Clock") {
+        t.cobalt
+    } else {
+        t.muted
+    }
+}
+
+priv fn short_badge_label(badge: str) -> str {
+    if badge == "Pure Blood (No Host Caps)" {
+        return "Pure Blood"
+    }
+    if badge == "Unrestricted Host Caps" {
+        return "Unrestricted"
+    }
+    badge.clone()
+}
+
+// Tab SVG icons (24x24 stroke paths for `bone.Tab`)
+priv const ICON_DISCOVER: str = "M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14M20 20l-4.2-4.2"
+priv const ICON_INSTALLED: str = "M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v6H4zM14 15h6v6h-6z"
+priv const ICON_UPDATES: str = "M12 4v11M7 11l5 5l5-5M5 20h14"
+priv const ICON_REPOS: str = "M12 3l8 4v5c0 5-3.5 8-8 9c-4.5-1-8-4-8-9V7l8-4z"
+
+// ---------------------------------------------------------------------------
+// Root View (`app.draw`)
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: State, mut v: bone.View<Msg>) {
+    let t = theme(v.env.dark)
+    v.on_open(.RefreshAll)
+
+    // Root-scoped async tasks stay alive across tab switches & detail navigation.
+    if s.fetching_index {
+        let url = "${normalize_repo_url(s.repo_url)}/v1/index.json"
+        v.fetch("index_${s.refresh_seq}", bone.Request { url, timeout: 15.0 }) { move r =>
+            .IndexReply(r.why, r.status, r.body.clone())
+        }
+    }
+    if s.fetching_sig {
+        let url = "${normalize_repo_url(s.repo_url)}/v1/index.sig"
+        v.fetch("sig_${s.refresh_seq}", bone.Request { url, timeout: 15.0 }) { move r =>
+            .SigReply(r.why, r.status, r.body.clone())
+        }
+    }
+    if s.fetching_installed {
+        v.call("installed_${s.installed_seq}", "bank", "list_installed", "[]") { move r =>
+            .InstalledReply(r.ok, r.status, r.body.clone())
+        }
+    }
+    if s.pending_op is .Some(op) {
+        v.call("bank_op_${op.seq}", "bank", op.method, op.args) { move r =>
+            .BankOpReply(r.ok, r.status, r.body.clone())
+        }
+    }
+
+    let updates = compute_updates(s.apps, s.installed)
+    let update_badge = if updates.is_empty() { "" } else { "${updates.len()}" }
+
+    let tabs: Vec<bone.Tab> = [
+        bone.Tab { label: "Discover", icon: ICON_DISCOVER, lines: true },
+        bone.Tab { label: "Installed", icon: ICON_INSTALLED, lines: true },
+        bone.Tab { label: "Updates", icon: ICON_UPDATES, lines: true, badge: update_badge },
+        bone.Tab { label: "Repos", icon: ICON_REPOS, lines: true },
+    ]
+    let tab_look = bone.TabLook {
+        tint: t.crimson,
+        color: t.muted,
+        background: t.surface,
+        line: t.border,
+        badge: t.crimson,
+    }
+
+    v.stack("root") { v =>
+        v.screen("home", bone.Screen { header: false, background: t.bg }) { v =>
+            v.tabs("tabs", s.tab, tabs, tab_look, { i => .SelectTab(i) }) { v, tab =>
+                if tab == 0 {
+                    draw_discover_tab(s, t, mut v)
+                } else if tab == 1 {
+                    draw_installed_tab(s, t, mut v)
+                } else if tab == 2 {
+                    draw_updates_tab(s, updates, t, mut v)
+                } else {
+                    draw_repos_tab(s, t, mut v)
+                }
+            }
+        }
+        if !s.selected_app_id.is_empty() {
+            let detail_title = match find_listing(s.apps, s.selected_app_id) {
+                .Some(a) => a.name.clone()
+                .None => s.selected_app_id.clone()
+            }
+            v.screen("detail", bone.Screen {
+                title: detail_title,
+                back: "Back",
+                bar: t.surface,
+                title_color: t.ink,
+                tint: t.crimson,
+                background: t.bg,
+            }) { v =>
+                v.on_back(.CloseDetail)
+                draw_detail_page(s, t, mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared UI Pieces
+// ---------------------------------------------------------------------------
+
+priv fn draw_pill(mut v: bone.View<Msg>, key: str, label: str, accent: bone.Color) {
+    v.row(key, bone.Style {
+        background: accent.fade(0.14),
+        border_width: 1.0,
+        border_color: accent.fade(0.32),
+        radius: 999.0,
+        padding_x: 9.0,
+        padding_y: 4.0,
+    }) { v =>
+        v.lines("t", label, 1, bone.Style {
+            color: accent,
+            font_size: 11.0,
+            weight: .Semibold,
+        })
+    }
+}
+
+priv fn draw_repo_status_pill(mut v: bone.View<Msg>, s: State, t: Theme) {
+    let (label, accent) = match s.sig_status {
+        .Verified => ("Signed • ${s.fingerprint}", t.emerald)
+        .Pending => ("Verifying signature...", t.cobalt)
+        .Invalid => ("SIGNATURE INVALID", t.crimson)
+        .Unverified => ("Unverified repo", t.amber)
+    }
+    draw_pill(mut v, "sig_pill", label, accent)
+}
+
+priv fn draw_tab_header(mut v: bone.View<Msg>, title: str, subtitle: str, busy: bool, t: Theme) {
+    v.col("hdr", bone.Style {
+        background: t.surface,
+        padding_top: v.env.top + 14.0,
+        padding_x: 16.0,
+        padding_bottom: 12.0,
+        border_bottom: 1.0,
+        border_color: t.border,
+        gap: 6.0,
+    }) { v =>
+        v.row("top", bone.Style { justify: .Between, align: .Center }) { v =>
+            v.col("titles", bone.Style { flex: 1.0, gap: 2.0 }) { v =>
+                v.lines("title", title, 1, bone.Style {
+                    color: t.ink,
+                    font_size: 24.0,
+                    weight: .Bold,
+                    letter_spacing: -0.4,
+                })
+                if !subtitle.is_empty() {
+                    v.lines("sub", subtitle, 1, bone.Style {
+                        color: t.muted,
+                        font_size: 12.0,
+                    })
+                }
+            }
+            if busy {
+                v.spinner("spin", t.crimson)
+            } else {
+                v.button("refresh", "Refresh", .RefreshAll, bone.Style {
+                    background: t.subtle,
+                    color: t.ink,
+                    radius: 10.0,
+                    padding_x: 12.0,
+                    padding_y: 8.0,
+                    font_size: 13.0,
+                    weight: .Semibold,
+                    press_opacity: 0.65,
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 0: Discover
+// ---------------------------------------------------------------------------
+
+priv fn draw_discover_tab(s: State, t: Theme, mut v: bone.View<Msg>) {
+    let busy = s.fetching_index || s.fetching_sig || s.fetching_installed
+    let sub = if s.repo.name.is_empty() { s.repo_url.clone() } else { s.repo.name.clone() }
+    v.col("discover", bone.Style { flex: 1.0, background: t.bg }) { v =>
+        draw_tab_header(mut v, "Blood Bank", sub, busy, t)
+
+        v.col("controls", bone.Style {
+            background: t.surface,
+            padding_x: 16.0,
+            padding_top: 10.0,
+            padding_bottom: 12.0,
+            border_bottom: 1.0,
+            border_color: t.border,
+            gap: 10.0,
+        }) { v =>
+            v.row("status_row", bone.Style { justify: .Between, align: .Center, gap: 8.0 }) { v =>
+                draw_repo_status_pill(mut v, s, t)
+                v.lines("count", "${s.apps.len()} apps", 1, bone.Style {
+                    color: t.muted,
+                    font_size: 12.0,
+                    weight: .Medium,
+                })
+            }
+
+            v.field(
+                "search",
+                s.search,
+                bone.Field {
+                    placeholder: "Search native Blood apps...",
+                    placeholder_color: t.muted,
+                    keyboard: .Search,
+                    return_key: .Search,
+                    capitalize: .None,
+                    autocorrect: false,
+                    tint: t.crimson,
+                },
+                bone.Style {
+                    height: 42.0,
+                    background: t.subtle,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 12.0,
+                    padding_x: 12.0,
+                    color: t.ink,
+                    font_size: 14.0,
+                },
+            ) { move txt => .SetSearch(move txt) }
+
+            v.row("chips", bone.Style { gap: 8.0, wrap: true }) { v =>
+                let cats: Vec<str> = ["All", "Utilities", "Communication"]
+                for i in 0..cats.len() {
+                    let cat = cats[i]
+                    let active = s.category == cat
+                    v.button("cat_$i", cat, .SetCategory(cat.clone()), bone.Style {
+                        background: if active { t.crimson } else { t.subtle },
+                        color: if active { bone.WHITE } else { t.ink },
+                        radius: 999.0,
+                        padding_x: 14.0,
+                        padding_y: 7.0,
+                        font_size: 13.0,
+                        weight: .Semibold,
+                        press_opacity: 0.7,
+                    })
+                }
+            }
+        }
+
+        if !s.load_error.is_empty() {
+            v.row("err_banner", bone.Style {
+                margin_x: 16.0,
+                margin_top: 12.0,
+                padding: 12.0,
+                radius: 12.0,
+                background: t.crimson.fade(0.12),
+                border_width: 1.0,
+                border_color: t.crimson.fade(0.35),
+            }) { v =>
+                v.text("msg", s.load_error, bone.Style {
+                    color: t.crimson,
+                    font_size: 13.0,
+                    weight: .Medium,
+                })
+            }
+        }
+
+        let indices = filtered_app_indices(s.apps, s.search, s.category)
+        v.scroll("feed", bone.Style { flex: 1.0, padding: 16.0, gap: 12.0 }) { v =>
+            if indices.is_empty() {
+                v.col("empty", bone.Style {
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 16.0,
+                    padding: 24.0,
+                    align: .Center,
+                    gap: 6.0,
+                }) { v =>
+                    let msg = if busy { "Fetching signed repository index..." } else { "No matching Blood apps" }
+                    v.text("t", msg, bone.Style { color: t.ink, font_size: 15.0, weight: .Semibold })
+                    v.text("sub", "Try another search query, category, or refresh your repository.", bone.Style {
+                        color: t.muted,
+                        font_size: 13.0,
+                        text_align: .Center,
+                    })
+                }
+            } else {
+                for k in 0..indices.len() {
+                    let app = s.apps[indices[k]]
+                    draw_app_card(mut v, "app_${app.id}", app, find_installed(s.installed, app.id), t)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_app_card(
+    mut v: bone.View<Msg>,
+    key: str,
+    app: AppListing,
+    inst: Option<InstalledApp>,
+    t: Theme,
+) {
+    let latest = latest_release(app)
+    v.col(key, bone.Style {
+        background: t.surface,
+        border_width: 1.0,
+        border_color: t.border,
+        radius: 16.0,
+        padding: 14.0,
+        gap: 10.0,
+        press_opacity: 0.72,
+    }) { v =>
+        v.on_press(.OpenDetail(app.id.clone()))
+
+        v.row("head", bone.Style { gap: 12.0, align: .Center }) { v =>
+            v.col("icon", bone.Style {
+                width: 44.0,
+                height: 44.0,
+                radius: 12.0,
+                background: t.crimson.fade(0.14),
+                border_width: 1.0,
+                border_color: t.crimson.fade(0.28),
+                align: .Center,
+                justify: .Center,
+            }) { v =>
+                v.lines("ch", app_monogram(app.name), 1, bone.Style {
+                    color: t.crimson,
+                    font_size: 18.0,
+                    weight: .Bold,
+                })
+            }
+
+            v.col("meta", bone.Style { flex: 1.0, gap: 2.0 }) { v =>
+                v.lines("name", app.name, 1, bone.Style {
+                    color: t.ink,
+                    font_size: 16.0,
+                    weight: .Bold,
+                })
+                v.lines("summary", app.summary, 2, bone.Style {
+                    color: t.muted,
+                    font_size: 13.0,
+                    line_height: 18.0,
+                })
+            }
+        }
+
+        // Version, size, and installed/update status pill
+        v.row("info", bone.Style { justify: .Between, align: .Center, gap: 8.0 }) { v =>
+            let ver_text = match latest {
+                .Some(rel) => "v${rel.version_name} • ${format_bytes(rel.size_bytes)}"
+                .None => "No releases"
+            }
+            v.lines("ver", ver_text, 1, bone.Style {
+                color: t.muted,
+                font_size: 12.0,
+                font: .Mono,
+            })
+
+            match inst {
+                .Some(cur) => {
+                    let has_update = match latest {
+                        .Some(rel) => rel.version_code > cur.version_code
+                        .None => false
+                    }
+                    if has_update {
+                        draw_pill(mut v, "state", "Update available", t.cobalt)
+                    } else {
+                        draw_pill(mut v, "state", "Installed • v${cur.version_name}", t.emerald)
+                    }
+                }
+                .None => {
+                    draw_pill(mut v, "state", app.category, t.muted)
+                }
+            }
+        }
+
+        // Blood Capability Audit badges
+        if !app.capabilities.badges.is_empty() {
+            v.row("badges", bone.Style { gap: 6.0, wrap: true }) { v =>
+                for b_i in 0..app.capabilities.badges.len() {
+                    let b = app.capabilities.badges[b_i]
+                    draw_pill(mut v, "b_$b_i", short_badge_label(b), badge_color(t, b))
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 1: Installed
+// ---------------------------------------------------------------------------
+
+priv fn draw_installed_tab(s: State, t: Theme, mut v: bone.View<Msg>) {
+    v.col("installed", bone.Style { flex: 1.0, background: t.bg }) { v =>
+        draw_tab_header(mut v, "Installed", "${s.installed.len()} Blood apps on device", s.fetching_installed, t)
+
+        v.scroll("list", bone.Style { flex: 1.0, padding: 16.0, gap: 12.0 }) { v =>
+            if s.installed.is_empty() {
+                v.col("empty", bone.Style {
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 16.0,
+                    padding: 24.0,
+                    align: .Center,
+                    gap: 6.0,
+                }) { v =>
+                    v.text("t", "No Blood apps installed yet", bone.Style { color: t.ink, font_size: 15.0, weight: .Semibold })
+                    v.text("sub", "Install apps from the Discover tab to manage and launch them here.", bone.Style {
+                        color: t.muted,
+                        font_size: 13.0,
+                        text_align: .Center,
+                    })
+                }
+            } else {
+                for i in 0..s.installed.len() {
+                    let inst = s.installed[i]
+                    let listing = find_listing(s.apps, inst.id)
+                    let title = match listing {
+                        .Some(a) => a.name.clone()
+                        .None => inst.id.clone()
+                    }
+                    v.col("inst_${inst.id}", bone.Style {
+                        background: t.surface,
+                        border_width: 1.0,
+                        border_color: t.border,
+                        radius: 16.0,
+                        padding: 14.0,
+                        gap: 10.0,
+                    }) { v =>
+                        v.row("top", bone.Style { justify: .Between, align: .Center, gap: 10.0 }) { v =>
+                            v.col("text", bone.Style { flex: 1.0, gap: 2.0, press_opacity: 0.7 }) { v =>
+                                v.on_press(.OpenDetail(inst.id.clone()))
+                                v.lines("name", title, 1, bone.Style { color: t.ink, font_size: 16.0, weight: .Bold })
+                                v.lines("ver", "v${inst.version_name} (code ${inst.version_code})", 1, bone.Style {
+                                    color: t.muted,
+                                    font_size: 12.0,
+                                    font: .Mono,
+                                })
+                            }
+                            v.button("open", "Open", .LaunchApp(inst.id.clone()), bone.Style {
+                                background: t.crimson,
+                                color: bone.WHITE,
+                                radius: 10.0,
+                                padding_x: 14.0,
+                                padding_y: 8.0,
+                                font_size: 13.0,
+                                weight: .Semibold,
+                                press_opacity: 0.7,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 2: Updates
+// ---------------------------------------------------------------------------
+
+priv fn draw_updates_tab(s: State, updates: Vec<UpdateItem>, t: Theme, mut v: bone.View<Msg>) {
+    let sub = if updates.is_empty() { "Everything is current" } else { "${updates.len()} update(s) ready" }
+    v.col("updates", bone.Style { flex: 1.0, background: t.bg }) { v =>
+        draw_tab_header(mut v, "Updates", sub, s.fetching_index || s.fetching_installed, t)
+
+        v.scroll("list", bone.Style { flex: 1.0, padding: 16.0, gap: 12.0 }) { v =>
+            if updates.is_empty() {
+                v.col("empty", bone.Style {
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 16.0,
+                    padding: 24.0,
+                    align: .Center,
+                    gap: 6.0,
+                }) { v =>
+                    v.text("t", "All Blood apps are up to date", bone.Style { color: t.ink, font_size: 15.0, weight: .Semibold })
+                    v.text("sub", "Signed updates from ${s.repo_url} will appear here automatically.", bone.Style {
+                        color: t.muted,
+                        font_size: 13.0,
+                        text_align: .Center,
+                    })
+                }
+            } else {
+                for i in 0..updates.len() {
+                    let u = updates[i]
+                    let is_busy = match s.pending_op {
+                        .Some(op) => op.app_id == u.app_id
+                        .None => false
+                    }
+                    v.col("upd_${u.app_id}", bone.Style {
+                        background: t.surface,
+                        border_width: 1.0,
+                        border_color: t.border,
+                        radius: 16.0,
+                        padding: 14.0,
+                        gap: 10.0,
+                    }) { v =>
+                        v.row("head", bone.Style { justify: .Between, align: .Center, gap: 10.0 }) { v =>
+                            v.col("meta", bone.Style { flex: 1.0, gap: 3.0, press_opacity: 0.7 }) { v =>
+                                v.on_press(.OpenDetail(u.app_id.clone()))
+                                v.lines("name", u.app_name, 1, bone.Style { color: t.ink, font_size: 16.0, weight: .Bold })
+                                v.lines("diff", "v${u.installed_version_name} -> v${u.latest_version_name} • ${format_bytes(u.size_bytes)}", 1, bone.Style {
+                                    color: t.cobalt,
+                                    font_size: 13.0,
+                                    weight: .Semibold,
+                                    font: .Mono,
+                                })
+                            }
+                            if is_busy {
+                                v.spinner("spin", t.crimson)
+                            } else {
+                                v.button("update", "Update", .InstallApp(u.app_id.clone()), bone.Style {
+                                    background: t.crimson,
+                                    color: bone.WHITE,
+                                    radius: 10.0,
+                                    padding_x: 14.0,
+                                    padding_y: 9.0,
+                                    font_size: 13.0,
+                                    weight: .Semibold,
+                                    press_opacity: 0.7,
+                                })
+                            }
+                        }
+
+                        if !u.changelog.trim().is_empty() {
+                            v.text("changelog", u.changelog, bone.Style {
+                                color: t.muted,
+                                font_size: 13.0,
+                                line_height: 18.0,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tab 3: Repos
+// ---------------------------------------------------------------------------
+
+priv fn draw_repos_tab(s: State, t: Theme, mut v: bone.View<Msg>) {
+    v.col("repos", bone.Style { flex: 1.0, background: t.bg }) { v =>
+        draw_tab_header(mut v, "Repositories", "Ed25519-signed Blood Bank registry", s.fetching_index || s.fetching_sig, t)
+
+        v.scroll("body", bone.Style { flex: 1.0, padding: 16.0, gap: 14.0 }) { v =>
+            // Active repository verification card
+            v.col("active_card", bone.Style {
+                background: t.surface,
+                border_width: 1.0,
+                border_color: t.border,
+                radius: 16.0,
+                padding: 16.0,
+                gap: 10.0,
+            }) { v =>
+                v.row("top", bone.Style { justify: .Between, align: .Center, gap: 8.0 }) { v =>
+                    let repo_title = if s.repo.name.is_empty() { "Active Repository" } else { s.repo.name.clone() }
+                    v.lines("name", repo_title, 1, bone.Style { color: t.ink, font_size: 17.0, weight: .Bold, flex: 1.0 })
+                    let (badge_txt, badge_col) = match s.sig_status {
+                        .Verified => ("VERIFIED", t.emerald)
+                        .Invalid => ("INVALID", t.crimson)
+                        .Pending => ("PENDING", t.cobalt)
+                        .Unverified => ("UNVERIFIED", t.amber)
+                    }
+                    draw_pill(mut v, "sig_badge", badge_txt, badge_col)
+                }
+
+                if !s.repo.description.is_empty() {
+                    v.text("desc", s.repo.description, bone.Style { color: t.muted, font_size: 13.0, line_height: 18.0 })
+                }
+
+                v.col("url_row", bone.Style { gap: 2.0 }) { v =>
+                    v.text("k", "Active URL", bone.Style { color: t.muted, font_size: 11.0, weight: .Semibold })
+                    v.text("v", s.repo_url, bone.Style { color: t.ink, font_size: 13.0, font: .Mono })
+                }
+
+                v.col("fp_row", bone.Style { gap: 2.0 }) { v =>
+                    v.text("k", "Ed25519 Key Fingerprint", bone.Style { color: t.muted, font_size: 11.0, weight: .Semibold })
+                    let fp = if s.fingerprint.is_empty() { "Not loaded yet" } else { s.fingerprint.clone() }
+                    v.text("v", fp, bone.Style { color: t.ink, font_size: 13.0, font: .Mono })
+                }
+            }
+
+            // Repo URL editor card
+            v.col("edit_card", bone.Style {
+                background: t.surface,
+                border_width: 1.0,
+                border_color: t.border,
+                radius: 16.0,
+                padding: 16.0,
+                gap: 10.0,
+            }) { v =>
+                v.text("label", "Repository URL", bone.Style { color: t.ink, font_size: 15.0, weight: .Semibold })
+                v.text("hint", "Emulator host loopback is http://10.0.2.2:8787", bone.Style { color: t.muted, font_size: 12.0 })
+
+                v.field(
+                    "repo_url",
+                    s.repo_input,
+                    bone.Field {
+                        placeholder: "http://10.0.2.2:8787",
+                        placeholder_color: t.muted,
+                        keyboard: .Url,
+                        return_key: .Go,
+                        capitalize: .None,
+                        autocorrect: false,
+                        tint: t.crimson,
+                    },
+                    bone.Style {
+                        height: 44.0,
+                        background: t.subtle,
+                        border_width: 1.0,
+                        border_color: t.border,
+                        radius: 12.0,
+                        padding_x: 12.0,
+                        color: t.ink,
+                        font_size: 14.0,
+                        font: .Mono,
+                    },
+                ) { move txt => .SetRepoInput(move txt) }
+                v.on_submit(.SaveAndRefreshRepo)
+
+                v.button("save_refresh", "Save & Refresh", .SaveAndRefreshRepo, bone.Style {
+                    background: t.crimson,
+                    color: bone.WHITE,
+                    radius: 12.0,
+                    padding_y: 13.0,
+                    font_size: 15.0,
+                    weight: .Bold,
+                    press_opacity: 0.72,
+                })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App Detail Page (Inline Stack Screen)
+// ---------------------------------------------------------------------------
+
+priv fn draw_detail_page(s: State, t: Theme, mut v: bone.View<Msg>) {
+    let .Some(app) = find_listing(s.apps, s.selected_app_id) else {
+        v.col("missing", bone.Style { flex: 1.0, align: .Center, justify: .Center, padding: 24.0 }) { v =>
+            v.text("t", "App not found in repository index", bone.Style { color: t.muted, font_size: 15.0 })
+        }
+        return
+    }
+    let latest = latest_release(app)
+    let inst = find_installed(s.installed, app.id)
+    let is_busy = match s.pending_op {
+        .Some(op) => op.app_id == app.id
+        .None => false
+    }
+
+    v.scroll("body", bone.Style { flex: 1.0, padding: 16.0, gap: 14.0 }) { v =>
+        // Hero card
+        v.col("hero", bone.Style {
+            background: t.surface,
+            border_width: 1.0,
+            border_color: t.border,
+            radius: 18.0,
+            padding: 16.0,
+            gap: 14.0,
+        }) { v =>
+            v.row("top", bone.Style { gap: 14.0, align: .Center }) { v =>
+                v.col("icon", bone.Style {
+                    width: 58.0,
+                    height: 58.0,
+                    radius: 16.0,
+                    background: t.crimson.fade(0.14),
+                    border_width: 1.0,
+                    border_color: t.crimson.fade(0.30),
+                    align: .Center,
+                    justify: .Center,
+                }) { v =>
+                    v.lines("ch", app_monogram(app.name), 1, bone.Style {
+                        color: t.crimson,
+                        font_size: 24.0,
+                        weight: .Bold,
+                    })
+                }
+                v.col("meta", bone.Style { flex: 1.0, gap: 3.0 }) { v =>
+                    v.lines("name", app.name, 2, bone.Style { color: t.ink, font_size: 20.0, weight: .Bold })
+                    v.lines("author", "${app.author} • ${app.license}", 1, bone.Style { color: t.muted, font_size: 13.0 })
+                    v.lines("id", app.id, 1, bone.Style { color: t.muted, font_size: 11.0, font: .Mono })
+                }
+            }
+
+            // Action buttons
+            v.col("actions", bone.Style { gap: 8.0 }) { v =>
+                if is_busy {
+                    v.row("working", bone.Style {
+                        background: t.subtle,
+                        radius: 12.0,
+                        padding: 12.0,
+                        gap: 10.0,
+                        align: .Center,
+                        justify: .Center,
+                    }) { v =>
+                        v.spinner("spin", t.crimson)
+                        v.text("label", s.op_status, bone.Style { color: t.ink, font_size: 14.0, weight: .Semibold })
+                    }
+                } else {
+                    match inst {
+                        .None => {
+                            let btn_label = match latest {
+                                .Some(rel) => "Install v${rel.version_name} • ${format_bytes(rel.size_bytes)}"
+                                .None => "Unavailable"
+                            }
+                            v.button("install", btn_label, .InstallApp(app.id.clone()), bone.Style {
+                                background: if s.sig_status == .Verified { t.crimson } else { t.muted },
+                                color: bone.WHITE,
+                                radius: 12.0,
+                                padding_y: 13.0,
+                                font_size: 15.0,
+                                weight: .Bold,
+                                press_opacity: 0.72,
+                            })
+                        }
+                        .Some(cur) => {
+                            let newer: Option<ApkRelease> = match latest {
+                                .Some(rel) => if rel.version_code > cur.version_code { .Some(rel.clone()) } else { .None }
+                                .None => .None
+                            }
+                            if newer is .Some(rel) {
+                                v.button("update", "Update to v${rel.version_name}", .InstallApp(app.id.clone()), bone.Style {
+                                    background: if s.sig_status == .Verified { t.cobalt } else { t.muted },
+                                    color: bone.WHITE,
+                                    radius: 12.0,
+                                    padding_y: 13.0,
+                                    font_size: 15.0,
+                                    weight: .Bold,
+                                    press_opacity: 0.72,
+                                })
+                            }
+                            v.row("installed_row", bone.Style { gap: 10.0 }) { v =>
+                                v.button("open", "Open", .LaunchApp(app.id.clone()), bone.Style {
+                                    flex: 1.0,
+                                    background: t.crimson,
+                                    color: bone.WHITE,
+                                    radius: 12.0,
+                                    padding_y: 12.0,
+                                    font_size: 15.0,
+                                    weight: .Bold,
+                                    press_opacity: 0.72,
+                                })
+                                v.button("uninstall", "Uninstall", .UninstallApp(app.id.clone()), bone.Style {
+                                    flex: 1.0,
+                                    background: t.subtle,
+                                    border_width: 1.0,
+                                    border_color: t.border,
+                                    color: t.ink,
+                                    radius: 12.0,
+                                    padding_y: 12.0,
+                                    font_size: 15.0,
+                                    weight: .Semibold,
+                                    press_opacity: 0.72,
+                                })
+                            }
+                        }
+                    }
+                }
+
+                // Live operation status pill/banner
+                if !is_busy && s.op_app_id == app.id && !s.op_status.is_empty() {
+                    let st_col = if s.op_is_error { t.crimson } else { t.emerald }
+                    v.row("status_box", bone.Style {
+                        background: st_col.fade(0.12),
+                        border_width: 1.0,
+                        border_color: st_col.fade(0.32),
+                        radius: 10.0,
+                        padding_x: 12.0,
+                        padding_y: 9.0,
+                    }) { v =>
+                        v.text("status_text", s.op_status, bone.Style {
+                            color: st_col,
+                            font_size: 13.0,
+                            weight: .Semibold,
+                        })
+                    }
+                }
+            }
+        }
+
+        // Blood Capability Audit section
+        v.col("audit_card", bone.Style {
+            background: t.surface,
+            border_width: 1.0,
+            border_color: t.border,
+            radius: 16.0,
+            padding: 16.0,
+            gap: 10.0,
+        }) { v =>
+            v.text("title", "Blood Capability Audit", bone.Style { color: t.ink, font_size: 16.0, weight: .Bold })
+            let summary_line = if !app.capabilities.unrestricted && app.capabilities.caps.is_empty() && !app.capabilities.uses_ffi {
+                "Pure Blood package: zero host capabilities and no native FFI."
+            } else if app.capabilities.unrestricted {
+                "Host capability list omitted (unrestricted host access)."
+            } else {
+                "Explicitly declares ${app.capabilities.caps.len()} host capability(ies) in package.blood."
+            }
+            v.text("summary", summary_line, bone.Style { color: t.muted, font_size: 13.0, line_height: 18.0 })
+
+            v.row("badges", bone.Style { gap: 6.0, wrap: true }) { v =>
+                for b_i in 0..app.capabilities.badges.len() {
+                    let b = app.capabilities.badges[b_i]
+                    draw_pill(mut v, "b_$b_i", b, badge_color(t, b))
+                }
+            }
+
+            let ffi_txt = if app.capabilities.uses_ffi { "Uses Native FFI: Yes" } else { "Uses Native FFI: No" }
+            let cb_txt = if app.capabilities.uses_callbacks { "Native Callbacks: Yes" } else { "Native Callbacks: No" }
+            v.text("ffi", "$ffi_txt • $cb_txt", bone.Style { color: t.muted, font_size: 12.0, font: .Mono })
+        }
+
+        // Release & Changelog section
+        if latest is .Some(rel) {
+            v.col("release_card", bone.Style {
+                background: t.surface,
+                border_width: 1.0,
+                border_color: t.border,
+                radius: 16.0,
+                padding: 16.0,
+                gap: 8.0,
+            }) { v =>
+                v.text("title", "Latest Release • v${rel.version_name}", bone.Style { color: t.ink, font_size: 16.0, weight: .Bold })
+                v.text("meta", "code ${rel.version_code} • ${rel.abi} • minSdk ${rel.min_sdk} • ${format_bytes(rel.size_bytes)}", bone.Style {
+                    color: t.muted,
+                    font_size: 12.0,
+                    font: .Mono,
+                })
+                if !rel.blood_toolchain.is_empty() {
+                    v.text("tc", "Built with Blood ${rel.blood_toolchain}", bone.Style { color: t.muted, font_size: 12.0 })
+                }
+                if rel.sha256.len() >= 16 {
+                    v.text("sha", "SHA-256: ${rel.sha256[0..16]}...", bone.Style { color: t.muted, font_size: 12.0, font: .Mono })
+                }
+                if !rel.changelog.trim().is_empty() {
+                    v.text("changelog", rel.changelog, bone.Style { color: t.ink, font_size: 14.0, line_height: 20.0 })
+                }
+            }
+        }
+
+        // About section
+        v.col("about_card", bone.Style {
+            background: t.surface,
+            border_width: 1.0,
+            border_color: t.border,
+            radius: 16.0,
+            padding: 16.0,
+            gap: 8.0,
+        }) { v =>
+            v.text("title", "About", bone.Style { color: t.ink, font_size: 16.0, weight: .Bold })
+            let body_txt = if app.description.trim().is_empty() { app.summary.clone() } else { app.description.clone() }
+            v.text("desc", body_txt, bone.Style { color: t.ink, font_size: 14.0, line_height: 20.0 })
+            if !app.source_url.is_empty() {
+                v.text("src", "Source: ${app.source_url}", bone.Style { color: t.muted, font_size: 12.0, font: .Mono })
+            }
+        }
+    }
+}
