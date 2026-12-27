@@ -1,24 +1,329 @@
 namespace blood_bank_db
 
+/// Stored record for a subscribed Blood Bank repository (used by clients).
 @derive(sql.Row, Eq, Show)
-pub struct ProbeRow {
-    pub id: i64,
+pub struct RepoRecord {
+    pub url: str,
     pub name: str,
+    pub pubkey_hex: str,
+    pub enabled: i64,
+    pub last_synced_at: i64,
 }
 
-pub fn probe_schema() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script("CREATE TABLE IF NOT EXISTS probe(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+@derive(sql.Row, Eq, Show)
+priv struct AppRow {
+    pub id: str,
+    pub name: str,
+    pub summary: str,
+    pub description: str,
+    pub author: str,
+    pub license: str,
+    pub category: str,
+    pub source_url: str,
+    pub publisher_pubkey: str,
+    pub capabilities_json: str,
 }
 
-pub fn probe_insert(name: str) -> ProbeRow needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO probe(name) VALUES($name) RETURNING id, name".returning_one<ProbeRow>()?
+@derive(sql.Row, Eq, Show)
+priv struct ReleaseRow {
+    pub version_code: i64,
+    pub version_name: str,
+    pub abi: str,
+    pub min_sdk: i64,
+    pub sha256: str,
+    pub size_bytes: i64,
+    pub apk_url: str,
+    pub changelog: str,
+    pub published_at: i64,
+    pub blood_toolchain: str,
 }
 
-test "sql.sqlite memory driver works" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        probe_schema()?
-        let row = probe_insert("blood-bank")?
-        assert row.id == 1
-        assert row.name == "blood-bank"
+/// Errors returned by `blood_bank_db` operations.
+@derive(Copy, Eq, Show)
+pub enum DbError {
+    SqlFailed,
+    CorruptJson,
+    PublisherMismatch,
+    VersionNotMonotonic,
+}
+
+/// Create all Blood Bank tables if they do not already exist.
+/// Runs against any `sql.Db` layer (`sql.sqlite.Open`, `sql.sqlite.Memory`, or future `sql.pg`).
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS apps (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    description TEXT NOT NULL,
+    author TEXT NOT NULL,
+    license TEXT NOT NULL,
+    category TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    publisher_pubkey TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS releases (
+    app_id TEXT NOT NULL,
+    version_code INTEGER NOT NULL,
+    version_name TEXT NOT NULL,
+    abi TEXT NOT NULL,
+    min_sdk INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    apk_url TEXT NOT NULL,
+    changelog TEXT NOT NULL,
+    published_at INTEGER NOT NULL,
+    blood_toolchain TEXT NOT NULL,
+    apk_path TEXT NOT NULL,
+    PRIMARY KEY (app_id, version_code)
+);
+
+CREATE TABLE IF NOT EXISTS repos (
+    url TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    pubkey_hex TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    last_synced_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cached_indexes (
+    repo_url TEXT PRIMARY KEY,
+    index_json TEXT NOT NULL,
+    sig_hex TEXT NOT NULL,
+    synced_at INTEGER NOT NULL
+);
+""")?
+}
+
+/// Return the pinned publisher Ed25519 public key for an existing app, if any.
+pub fn get_app_publisher(app_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT publisher_pubkey FROM apps WHERE id = $app_id".scalar_opt<str>()?
+}
+
+/// Return the highest published `version_code` for an app, if any.
+pub fn get_max_version_code(app_id: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    let raw = sql"SELECT MAX(version_code) FROM releases WHERE app_id = $app_id".scalar_opt<i64>()?
+    match raw {
+        .Some(v) if v > 0 => .Some(v.to_u64())
+        _ => .None
     }
+}
+
+/// Insert or update an app listing and record a new APK release.
+/// Enforces publisher key pinning (TOFU) and strict `version_code` monotonicity.
+pub fn publish_release(
+    app_id: str,
+    name: str,
+    summary: str,
+    description: str,
+    author: str,
+    license: str,
+    category: str,
+    source_url: str,
+    publisher_pubkey: str,
+    capabilities: blood_bank_core.CapabilityAudit,
+    release: blood_bank_core.ApkRelease,
+    apk_path: str,
+    now_secs: i64,
+) needs { sql.Db } fails { DbError } {
+    let existing_pub = get_app_publisher(app_id) catch { _ => fail .SqlFailed }
+    if existing_pub is .Some(pinned) {
+        if pinned != publisher_pubkey {
+            fail .PublisherMismatch
+        }
+    }
+
+    let existing_max = get_max_version_code(app_id) catch { _ => fail .SqlFailed }
+    blood_bank_core.validate_version_monotonic(existing_max, release.version_code) catch {
+        _ => fail .VersionNotMonotonic
+    }
+
+    let caps_json = std.json.encode<blood_bank_core.CapabilityAudit>(capabilities)
+
+    let _ = sql"""
+INSERT INTO apps (
+    id, name, summary, description, author, license, category, source_url,
+    publisher_pubkey, capabilities_json, updated_at
+) VALUES (
+    $app_id, $name, $summary, $description, $author, $license, $category, $source_url,
+    $publisher_pubkey, $caps_json, $now_secs
+)
+ON CONFLICT(id) DO UPDATE SET
+    name = excluded.name,
+    summary = excluded.summary,
+    description = excluded.description,
+    author = excluded.author,
+    license = excluded.license,
+    category = excluded.category,
+    source_url = excluded.source_url,
+    capabilities_json = excluded.capabilities_json,
+    updated_at = excluded.updated_at
+""".exec() catch { _ => fail .SqlFailed }
+
+    let vc = release.version_code.to_i64()
+    let msdk = release.min_sdk.to_i64()
+    let sz = release.size_bytes.to_i64()
+    let vname = release.version_name
+    let abi = release.abi
+    let sha = release.sha256
+    let url = release.apk_url
+    let log = release.changelog
+    let pat = release.published_at
+    let tc = release.blood_toolchain
+
+    let _ = sql"""
+INSERT INTO releases (
+    app_id, version_code, version_name, abi, min_sdk, sha256,
+    size_bytes, apk_url, changelog, published_at, blood_toolchain, apk_path
+) VALUES (
+    $app_id, $vc, $vname, $abi, $msdk, $sha,
+    $sz, $url, $log, $pat, $tc, $apk_path
+)
+""".exec() catch { _ => fail .SqlFailed }
+}
+
+priv fn list_releases_for_app(app_id: str) -> Vec<blood_bank_core.ApkRelease> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+SELECT version_code, version_name, abi, min_sdk, sha256, size_bytes,
+       apk_url, changelog, published_at, blood_toolchain
+FROM releases
+WHERE app_id = $app_id
+ORDER BY version_code ASC
+""".query_as<ReleaseRow>()?
+
+    let out: Vec<blood_bank_core.ApkRelease> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push(blood_bank_core.ApkRelease {
+            version_code: r.version_code.to_u64(),
+            version_name: r.version_name.clone(),
+            abi: r.abi.clone(),
+            min_sdk: r.min_sdk.to_u32(),
+            sha256: r.sha256.clone(),
+            size_bytes: r.size_bytes.to_u64(),
+            apk_url: r.apk_url.clone(),
+            changelog: r.changelog.clone(),
+            published_at: r.published_at,
+            blood_toolchain: r.blood_toolchain.clone(),
+        })
+    }
+    out
+}
+
+priv fn app_row_to_listing(row: AppRow) -> blood_bank_core.AppListing needs { sql.Db } fails { DbError } {
+    let caps = std.json.decode<blood_bank_core.CapabilityAudit>(row.capabilities_json) catch {
+        _ => fail .CorruptJson
+    }
+    let releases = list_releases_for_app(row.id) catch { _ => fail .SqlFailed }
+    blood_bank_core.AppListing {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        summary: row.summary.clone(),
+        description: row.description.clone(),
+        author: row.author.clone(),
+        license: row.license.clone(),
+        category: row.category.clone(),
+        source_url: row.source_url.clone(),
+        publisher_pubkey: row.publisher_pubkey.clone(),
+        capabilities: caps,
+        releases,
+    }
+}
+
+/// Return all apps in the registry ordered by `id`.
+pub fn list_apps() -> Vec<blood_bank_core.AppListing> needs { sql.Db } fails { DbError } {
+    let rows = sql"""
+SELECT id, name, summary, description, author, license, category, source_url,
+       publisher_pubkey, capabilities_json
+FROM apps
+ORDER BY id ASC
+""".query_as<AppRow>() catch { _ => fail .SqlFailed }
+
+    let out: Vec<blood_bank_core.AppListing> = []
+    for i in 0..rows.len() {
+        out.push(app_row_to_listing(rows[i])?)
+    }
+    out
+}
+
+/// Look up a single app by its Android `applicationId`.
+pub fn get_app(app_id: str) -> Option<blood_bank_core.AppListing> needs { sql.Db } fails { DbError } {
+    let row_opt = sql"""
+SELECT id, name, summary, description, author, license, category, source_url,
+       publisher_pubkey, capabilities_json
+FROM apps
+WHERE id = $app_id
+""".query_opt<AppRow>() catch { _ => fail .SqlFailed }
+
+    match row_opt {
+        .Some(row) => .Some(app_row_to_listing(row)?)
+        .None => .None
+    }
+}
+
+/// Look up the stored disk path for a specific APK release.
+pub fn get_release_apk_path(app_id: str, version_code: u64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let vc = version_code.to_i64()
+    sql"SELECT apk_path FROM releases WHERE app_id = $app_id AND version_code = $vc".scalar_opt<str>()?
+}
+
+/// Look up the expected SHA-256 digest for a specific APK release.
+pub fn get_release_sha256(app_id: str, version_code: u64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let vc = version_code.to_i64()
+    sql"SELECT sha256 FROM releases WHERE app_id = $app_id AND version_code = $vc".scalar_opt<str>()?
+}
+
+/// Build a full `RepoIndex` snapshot from the database.
+pub fn build_repo_index(meta: blood_bank_core.RepoMeta) -> blood_bank_core.RepoIndex needs { sql.Db } fails { DbError } {
+    let apps = list_apps()?
+    blood_bank_core.RepoIndex {
+        format_version: 1u32,
+        repo: meta.clone(),
+        apps,
+    }
+}
+
+/// Count apps currently stored in the database.
+pub fn count_apps() -> u64 needs { sql.Db } fails { sql.Error } {
+    let c = sql"SELECT COUNT(*) FROM apps".scalar<i64>()?
+    if c < 0 { 0u64 } else { c.to_u64() }
+}
+
+/// Client-side: add or update a subscribed repository entry.
+pub fn upsert_repo(url: str, name: str, pubkey_hex: str, enabled: bool, synced_at: i64) needs { sql.Db } fails { sql.Error } {
+    let en: i64 = if enabled { 1 } else { 0 }
+    let _ = sql"""
+INSERT INTO repos (url, name, pubkey_hex, enabled, last_synced_at)
+VALUES ($url, $name, $pubkey_hex, $en, $synced_at)
+ON CONFLICT(url) DO UPDATE SET
+    name = excluded.name,
+    pubkey_hex = excluded.pubkey_hex,
+    enabled = excluded.enabled,
+    last_synced_at = excluded.last_synced_at
+""".exec()?
+}
+
+/// Client-side: list subscribed repositories.
+pub fn list_repos() -> Vec<RepoRecord> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT url, name, pubkey_hex, enabled, last_synced_at FROM repos ORDER BY url ASC".query_as<RepoRecord>()?
+}
+
+/// Client-side: cache a verified signed repository index for offline browsing.
+pub fn save_cached_index(repo_url: str, index_json: str, sig_hex: str, synced_at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+INSERT INTO cached_indexes (repo_url, index_json, sig_hex, synced_at)
+VALUES ($repo_url, $index_json, $sig_hex, $synced_at)
+ON CONFLICT(repo_url) DO UPDATE SET
+    index_json = excluded.index_json,
+    sig_hex = excluded.sig_hex,
+    synced_at = excluded.synced_at
+""".exec()?
+}
+
+/// Client-side: load the last cached `index.json` for a repo URL.
+pub fn load_cached_index(repo_url: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT index_json FROM cached_indexes WHERE repo_url = $repo_url".scalar_opt<str>()?
 }

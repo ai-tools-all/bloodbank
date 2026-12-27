@@ -1,13 +1,324 @@
 namespace blood_bank_server
 
-pub fn greet() -> str {
-    "hello from blood_bank_server\n"
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str,
+    pub repo_name: str,
+    pub pubkey_hex: str,
+    pub fingerprint: str,
+    pub app_count: u64,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Runtime configuration for a Blood Bank registry instance.
+pub struct RegistryConfig {
+    pub repo_name: str,
+    pub repo_description: str,
+    pub base_url: str,
+    pub data_dir: str,
+    pub repo_seed_hex: str,
+    pub repo_pubkey_hex: str,
 }
 
-test "greets" {
-    assert greet() == "hello from blood_bank_server\n"
+/// Build the canonical `index.json` text and its Ed25519 signature hex.
+pub fn build_signed_index(cfg: RegistryConfig) -> (str, str) needs { sql.Db, std.sys.Clock } fails { blood_bank_db.DbError, blood_bank_core.CoreError } {
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+    let meta = blood_bank_core.RepoMeta {
+        name: cfg.repo_name.clone(),
+        description: cfg.repo_description.clone(),
+        base_url: cfg.base_url.clone(),
+        pubkey_hex: cfg.repo_pubkey_hex.clone(),
+        updated_at: now_s,
+    }
+    let idx = blood_bank_db.build_repo_index(meta)?
+    let json_text = std.json.encode<blood_bank_core.RepoIndex>(idx)
+    let bytes = std.bytes.of_str(json_text)
+    let sig_hex = blood_bank_core.ed25519_sign_hex(cfg.repo_seed_hex, bytes.view_of())?
+    (json_text, sig_hex)
+}
+
+/// Strip an optional ".apk" suffix from a route parameter and parse `version_code`.
+priv fn parse_version_code_param(raw: str) -> Option<u64> {
+    let clean = if raw.ends_with(".apk") {
+        raw[0..raw.len() - 4].clone()
+    } else {
+        raw.clone()
+    }
+    let parsed = std.num.parse_u64(clean) catch { _ => return .None }
+    if parsed == 0 { .None } else { .Some(parsed) }
+}
+
+/// Handle `POST /v1/publish`: verify signature, decode APK, check SHA-256, persist to disk + SQLite.
+pub fn handle_publish(cfg: RegistryConfig, body_bytes: [u8]) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode_bytes<blood_bank_core.PublishRequest>(body_bytes) catch {
+        _ => return http.Response.error_json(400, "bad_json", "invalid publish JSON payload")
+    }
+
+    blood_bank_core.validate_publish_fields(req) catch {
+        _ => return http.Response.error_json(422, "invalid_fields", "publish manifest validation failed")
+    }
+
+    if !blood_bank_core.verify_publish_signature(req) {
+        return http.Response.error_json(401, "invalid_signature", "publisher Ed25519 signature verification failed")
+    }
+
+    let b64_bytes = std.bytes.of_str(req.apk_base64)
+    let apk_bytes = std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard) catch {
+        std.Malformed { .. } => return http.Response.error_json(400, "bad_apk_base64", "apk_base64 is not valid base64")
+    }
+    if apk_bytes.is_empty() {
+        return http.Response.error_json(400, "empty_apk", "APK payload is empty")
+    }
+
+    if !blood_bank_core.verify_sha256_hex(apk_bytes.view_of(), req.apk_sha256) {
+        return http.Response.error_json(422, "sha256_mismatch", "decoded APK bytes do not match apk_sha256")
+    }
+
+    // Audit Blood capabilities from the submitted `package.blood`
+    let caps = blood_bank_core.audit_package_blood(req.package_blood)
+
+    // Store APK artifact under `<data_dir>/apks/<app_id>/<version_code>.apk`
+    let app_dir = "${cfg.data_dir}/apks/${req.app_id}"
+    std.sys.Fs.make_dir_all(app_dir) catch {
+        _ => return http.Response.error_json(500, "storage_error", "failed to create APK directory")
+    }
+    let apk_path = "$app_dir/${req.version_code}.apk"
+    std.sys.Fs.write(apk_path, apk_bytes.clone()) catch {
+        _ => return http.Response.error_json(500, "storage_error", "failed to write APK file")
+    }
+
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64)
+    let apk_url = "/v1/apks/${req.app_id}/${req.version_code}.apk"
+    let release = blood_bank_core.ApkRelease {
+        version_code: req.version_code,
+        version_name: req.version_name.clone(),
+        abi: req.abi.clone(),
+        min_sdk: req.min_sdk,
+        sha256: req.apk_sha256.clone(),
+        size_bytes: apk_bytes.len(),
+        apk_url: apk_url.clone(),
+        changelog: req.changelog.clone(),
+        published_at: now_s,
+        blood_toolchain: req.blood_toolchain.clone(),
+    }
+
+    blood_bank_db.publish_release(
+        req.app_id,
+        req.name,
+        req.summary,
+        req.description,
+        req.author,
+        req.license,
+        req.category,
+        req.source_url,
+        req.publisher_pubkey,
+        caps,
+        release,
+        apk_path,
+        now_s,
+    ) catch {
+        blood_bank_db.DbError.PublisherMismatch =>
+            return http.Response.error_json(403, "publisher_mismatch", "app_id is pinned to a different publisher key")
+        blood_bank_db.DbError.VersionNotMonotonic =>
+            return http.Response.error_json(409, "version_conflict", "version_code must be strictly greater than existing releases")
+        _ =>
+            return http.Response.error_json(500, "db_error", "failed to save release to SQLite")
+    }
+
+    let (_, index_sig) = build_signed_index(cfg) catch {
+        _ => return http.Response.error_json(500, "sign_error", "failed to sign updated repository index")
+    }
+
+    http.Response.json(201, blood_bank_core.PublishResponse {
+        app_id: req.app_id,
+        version_code: req.version_code,
+        version_name: req.version_name,
+        apk_sha256: req.apk_sha256,
+        apk_url,
+        index_signature_hex: index_sig,
+    })
+}
+
+/// Dispatch all HTTP routes for a Blood Bank registry server.
+pub fn dispatch_request(cfg: RegistryConfig, req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    if http.unmatched_response(req) is .Some(answer) {
+        return answer
+    }
+    match req.route_id() {
+        // GET /v1/health
+        0u32 => {
+            let count = blood_bank_db.count_apps() catch { _ => 0u64 }
+            http.Response.json(200, HealthResponse {
+                status: "ok",
+                repo_name: cfg.repo_name.clone(),
+                pubkey_hex: cfg.repo_pubkey_hex.clone(),
+                fingerprint: blood_bank_core.key_fingerprint(cfg.repo_pubkey_hex),
+                app_count: count,
+            })
+        }
+        // GET /v1/index.json
+        1u32 => {
+            let (json_text, _) = build_signed_index(cfg) catch {
+                _ => return http.Response.error_json(500, "index_error", "failed to build index")
+            }
+            http.Response.text(200, move json_text).with_content_type("application/json")
+        }
+        // GET /v1/index.sig
+        2u32 => {
+            let (_, sig_hex) = build_signed_index(cfg) catch {
+                _ => return http.Response.error_json(500, "index_error", "failed to sign index")
+            }
+            http.Response.text(200, move sig_hex).with_content_type("text/plain")
+        }
+        // GET /v1/apps
+        3u32 => {
+            let apps = blood_bank_db.list_apps() catch {
+                _ => return http.Response.error_json(500, "db_error", "failed to list apps")
+            }
+            http.Response.json(200, apps)
+        }
+        // GET /v1/apps/{id}
+        4u32 => {
+            let .Some(app_id) = req.param(0) else {
+                return http.Response.error_json(400, "missing_id", "missing app id")
+            }
+            let found = blood_bank_db.get_app(app_id) catch {
+                _ => return http.Response.error_json(500, "db_error", "failed to query app")
+            }
+            match found {
+                .Some(app) => http.Response.json(200, app)
+                .None => http.Response.error_json(404, "not_found", "app not found")
+            }
+        }
+        // GET /v1/apks/{id}/{version}
+        5u32 => {
+            let .Some(app_id) = req.param(0) else {
+                return http.Response.error_json(400, "missing_id", "missing app id")
+            }
+            let .Some(ver_raw) = req.param(1) else {
+                return http.Response.error_json(400, "missing_version", "missing version_code")
+            }
+            let .Some(vc) = parse_version_code_param(ver_raw) else {
+                return http.Response.error_json(400, "bad_version", "invalid version_code")
+            }
+            let path_opt = blood_bank_db.get_release_apk_path(app_id, vc) catch {
+                _ => return http.Response.error_json(500, "db_error", "failed to look up APK path")
+            }
+            let .Some(apk_path) = path_opt else {
+                return http.Response.error_json(404, "not_found", "APK release not found")
+            }
+            let bytes = std.sys.Fs.read(apk_path) catch {
+                _ => return http.Response.error_json(404, "missing_artifact", "APK artifact missing on disk")
+            }
+            let sha = blood_bank_core.sha256_hex(bytes.view_of())
+            http.Response.bytes(200, move bytes)
+                .with_content_type("application/vnd.android.package-archive")
+                .with_header("X-BloodBank-Sha256", sha)
+        }
+        // POST /v1/publish
+        6u32 => handle_publish(cfg, req.body_bytes())
+        _ => http.Response.error_json(404, "not_found", "unknown route")
+    }
+}
+
+/// Register Blood Bank registry routes on an `http.RouterBuilder`.
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/v1/health", 0u32)?
+    b.add(.Get, "/v1/index.json", 1u32)?
+    b.add(.Get, "/v1/index.sig", 2u32)?
+    b.add(.Get, "/v1/apps", 3u32)?
+    b.add(.Get, "/v1/apps/{id}", 4u32)?
+    b.add(.Get, "/v1/apks/{id}/{version}", 5u32)?
+    b.add(.Post, "/v1/publish", 6u32)?
+}
+
+layer RegistryApp(cfg: RegistryConfig): http.App needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_request(cfg, req)
+    }
+}
+
+/// Load or generate the persistent Ed25519 repository signing seed under `<data_dir>/repo.key`.
+priv fn load_or_create_repo_seed(data_dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let key_path = "$data_dir/repo.key"
+    if std.sys.Fs.exists(key_path)? {
+        let existing = std.sys.Fs.read_text(key_path)?.trim()
+        if existing.len() == 64 && std.enc.is_lower_hex(existing) {
+            return existing
+        }
+    }
+    std.sys.Fs.make_dir_all(data_dir)?
+    let seed = std.crypto.ed25519_keygen()?
+    let seed_hex = std.enc.hex_32(seed)
+    std.sys.write_text(key_path, "$seed_hex\n")?
+    seed_hex
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let port_str = std.sys.Env.var("BLOOD_BANK_PORT") ?? "8787"
+        let port = (std.num.parse_u64(port_str) ?? 8787u64).to_u16()
+        let data_dir = std.sys.Env.var("BLOOD_BANK_DATA_DIR") ?? "./data/registry"
+        let base_url = std.sys.Env.var("BLOOD_BANK_BASE_URL") ?? "http://10.0.2.2:$port"
+        let repo_name = std.sys.Env.var("BLOOD_BANK_REPO_NAME") ?? "Blood Bank Local"
+
+        std.sys.Fs.make_dir_all(data_dir) catch {
+            e => {
+                std.sys.Stdio.eprintln("blood_bank_server: mkdir failed: $e")
+                return 1u8
+            }
+        }
+
+        let seed_hex = load_or_create_repo_seed(data_dir) catch {
+            _ => {
+                std.sys.Stdio.eprintln("blood_bank_server: failed to load or generate repo.key")
+                return 1u8
+            }
+        }
+        let pubkey_hex = blood_bank_core.ed25519_public_hex(seed_hex) catch {
+            _ => {
+                std.sys.Stdio.eprintln("blood_bank_server: invalid repo key")
+                return 1u8
+            }
+        }
+        let db_path = "$data_dir/registry.db"
+        let cfg = RegistryConfig {
+            repo_name: repo_name.clone(),
+            repo_description: "Blood Bank Android App Distribution Registry",
+            base_url: base_url.clone(),
+            data_dir: data_dir.clone(),
+            repo_seed_hex: seed_hex,
+            repo_pubkey_hex: pubkey_hex.clone(),
+        }
+
+        let ok = true
+        try {
+            provide { sql.sqlite.Open(db_path, .{}) } {
+                blood_bank_db.migrate()?
+                let fp = blood_bank_core.key_fingerprint(pubkey_hex)
+                std.sys.Stdio.eprintln("blood_bank_server listening on 0.0.0.0:$port (repo='$repo_name', key=$fp, db=$db_path)")
+                provide { RegistryApp(cfg) } {
+                    let opts = http.ServeOptions {
+                        addr: http.ANY_ADDR,
+                        config: http.Config { max_body: 64 * 1024 * 1024 },
+                    }
+                    http.serve_with(port, opts, { _ => .Continue }) catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("blood_bank_server: serve failed")
+                            ok = false
+                        }
+                    }
+                }
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood_bank_server: sqlite error: $e")
+                return 1u8
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
 }

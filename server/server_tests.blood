@@ -1,0 +1,114 @@
+namespace blood_bank_server
+
+priv fn encode_base64_str(bytes: [u8]) -> str {
+    let out_len = std.enc.base64_encoded_len(bytes.len, .Standard)
+    let buf: Vec<u8> = Vec.with_capacity(out_len)
+    for _ in 0..out_len {
+        buf.push(0u8)
+    }
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut buf.slice_mut(0, out_len))
+    std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn test_config() -> RegistryConfig {
+    let seed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let pubkey = blood_bank_core.ed25519_public_hex(seed) catch { _ => "" }
+    RegistryConfig {
+        repo_name: "Test Blood Bank",
+        repo_description: "Loopback test registry",
+        base_url: "http://10.0.2.2:8787",
+        data_dir: "/registry",
+        repo_seed_hex: seed,
+        repo_pubkey_hex: pubkey,
+    }
+}
+
+priv fn body_bytes_of(b: http.Body) -> Vec<u8> {
+    match b {
+        .Empty => []
+        .Text(s) => std.bytes.of_str(s)
+        .Bytes(bs) => bs.clone()
+        .SizedEmpty(_) => []
+    }
+}
+
+test "registry loopback: publish, index signature verification, and apk download" {
+    let cfg = test_config()
+    let dev_seed = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let dev_pub = blood_bank_core.ed25519_public_hex(dev_seed)?
+
+    let fake_apk = std.bytes.of_str("PK\x03\x04fake-blood-android-apk-v1")
+    let apk_sha = blood_bank_core.sha256_hex(fake_apk.view_of())
+    let apk_b64 = encode_base64_str(fake_apk.view_of())
+    let sign_msg = blood_bank_core.publish_signing_payload(
+        "org.bloodbank.timers",
+        1,
+        "1.0.0",
+        "arm64-v8a",
+        apk_sha,
+    )
+    let sign_bytes = std.bytes.of_str(sign_msg)
+    let sig_hex = blood_bank_core.ed25519_sign_hex(dev_seed, sign_bytes.view_of())?
+
+    let pub_req = blood_bank_core.PublishRequest {
+        app_id: "org.bloodbank.timers",
+        name: "Blood Timers",
+        summary: "Create, start, and stop timers",
+        description: "Simple Blood Android timers app",
+        author: "Abhishek",
+        license: "MIT",
+        category: "Utilities",
+        source_url: "https://example.org/timers",
+        version_code: 1,
+        version_name: "1.0.0",
+        abi: "arm64-v8a",
+        min_sdk: 28,
+        changelog: "Initial v1 timers release",
+        blood_toolchain: "0.0.25",
+        package_blood: "Package {\n    name: \"timers\"\n    caps: [.Clock]\n}\n",
+        apk_sha256: apk_sha.clone(),
+        apk_base64: apk_b64,
+        publisher_pubkey: dev_pub,
+        signature_hex: sig_hex,
+    }
+    let pub_json = std.json.encode<blood_bank_core.PublishRequest>(pub_req)
+
+    provide { std.sys.Clock.Live, std.sys.MemFs, sql.sqlite.Memory } {
+        blood_bank_db.migrate()?
+        provide { RegistryApp(cfg) } {
+            // Health before publish
+            let h0 = http.call(.Get, "/v1/health")
+            assert h0.status == 200u16
+
+            // Publish v1
+            let r_pub = http.call(.Post, "/v1/publish", "Content-Type: application/json\r\n", pub_json)
+            assert r_pub.status == 201u16
+
+            // Fetch signed index.json and index.sig and verify Ed25519 signature
+            let r_idx = http.call(.Get, "/v1/index.json")
+            assert r_idx.status == 200u16
+            let r_sig = http.call(.Get, "/v1/index.sig")
+            assert r_sig.status == 200u16
+
+            let idx_bytes = body_bytes_of(r_idx.body)
+            let sig_bytes = body_bytes_of(r_sig.body)
+            let sig_str = std.text.from_utf8_slice(sig_bytes.view_of())?
+            assert blood_bank_core.ed25519_verify_hex(cfg.repo_pubkey_hex, idx_bytes.view_of(), sig_str)
+
+            let decoded_idx = std.json.decode_bytes<blood_bank_core.RepoIndex>(idx_bytes.view_of())?
+            assert decoded_idx.apps.len() == 1
+            assert decoded_idx.apps[0].id == "org.bloodbank.timers"
+            assert decoded_idx.apps[0].capabilities.caps.len() == 1
+
+            // Download APK and verify SHA-256 matches
+            let r_apk = http.call(.Get, "/v1/apks/org.bloodbank.timers/1.apk")
+            assert r_apk.status == 200u16
+            let apk_dl = body_bytes_of(r_apk.body)
+            assert blood_bank_core.verify_sha256_hex(apk_dl.view_of(), apk_sha)
+
+            // Duplicate version_code rejected with 409
+            let r_dup = http.call(.Post, "/v1/publish", "Content-Type: application/json\r\n", pub_json)
+            assert r_dup.status == 409u16
+        }
+    }
+}

@@ -1,0 +1,145 @@
+namespace blood_bank_db
+
+test "sql.sqlite catalog publish, publisher pinning, monotonicity, and index build" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        migrate()?
+        assert count_apps()? == 0
+
+        let caps = blood_bank_core.audit_package_blood("""
+Package {
+    name: "timers"
+    caps: [.Clock]
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true }]
+}
+""")
+        let pub1 = "1111111111111111111111111111111111111111111111111111111111111111"
+        let pub2 = "2222222222222222222222222222222222222222222222222222222222222222"
+
+        let rel1 = blood_bank_core.ApkRelease {
+            version_code: 1,
+            version_name: "1.0.0",
+            abi: "arm64-v8a",
+            min_sdk: 28,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            size_bytes: 4096,
+            apk_url: "/v1/apks/org.bloodbank.timers/1.apk",
+            changelog: "Initial timers app",
+            published_at: 1000,
+            blood_toolchain: "0.0.25",
+        }
+
+        publish_release(
+            "org.bloodbank.timers",
+            "Blood Timers",
+            "Simple countdown timers",
+            "Create, start, and stop timers",
+            "Abhishek",
+            "MIT",
+            "Utilities",
+            "https://example.org/timers",
+            pub1,
+            caps.clone(),
+            rel1,
+            "/tmp/timers-1.apk",
+            1000,
+        )?
+        assert count_apps()? == 1
+
+        // Reject different publisher key for same app_id
+        let hijacked = true
+        let rel2_bad = blood_bank_core.ApkRelease {
+            version_code: 2,
+            version_name: "1.1.0",
+            abi: "arm64-v8a",
+            min_sdk: 28,
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            size_bytes: 5000,
+            apk_url: "/v1/apks/org.bloodbank.timers/2.apk",
+            changelog: "Hijack attempt",
+            published_at: 2000,
+            blood_toolchain: "0.0.25",
+        }
+        publish_release(
+            "org.bloodbank.timers",
+            "Blood Timers",
+            "Simple countdown timers",
+            "Hijacked",
+            "Mallory",
+            "MIT",
+            "Utilities",
+            "https://example.org/timers",
+            pub2,
+            caps.clone(),
+            rel2_bad.clone(),
+            "/tmp/timers-2.apk",
+            2000,
+        ) catch { DbError.PublisherMismatch => hijacked = false, _ => ? }
+        assert !hijacked
+
+        // Reject non-monotonic version_code
+        let non_mono = true
+        publish_release(
+            "org.bloodbank.timers",
+            "Blood Timers",
+            "Simple countdown timers",
+            "Duplicate version",
+            "Abhishek",
+            "MIT",
+            "Utilities",
+            "https://example.org/timers",
+            pub1,
+            caps.clone(),
+            blood_bank_core.ApkRelease {
+                version_code: 1,
+                version_name: "1.0.1",
+                abi: "arm64-v8a",
+                min_sdk: 28,
+                sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                size_bytes: 4100,
+                apk_url: "/v1/apks/org.bloodbank.timers/1.apk",
+                changelog: "Dup",
+                published_at: 1500,
+                blood_toolchain: "0.0.25",
+            },
+            "/tmp/timers-1b.apk",
+            1500,
+        ) catch { DbError.VersionNotMonotonic => non_mono = false, _ => ? }
+        assert !non_mono
+
+        // Valid v2 publish by original publisher
+        publish_release(
+            "org.bloodbank.timers",
+            "Blood Timers",
+            "Simple countdown timers",
+            "Now with presets",
+            "Abhishek",
+            "MIT",
+            "Utilities",
+            "https://example.org/timers",
+            pub1,
+            caps,
+            rel2_bad,
+            "/tmp/timers-2.apk",
+            2000,
+        )?
+
+        let idx = build_repo_index(blood_bank_core.RepoMeta {
+            name: "Blood Bank Local",
+            description: "Local dev registry",
+            base_url: "http://10.0.2.2:8787",
+            pubkey_hex: pub1.clone(),
+            updated_at: 2000,
+        })?
+        assert idx.apps.len() == 1
+        assert idx.apps[0].releases.len() == 2
+        assert idx.apps[0].releases[1].version_code == 2
+        assert get_release_apk_path("org.bloodbank.timers", 2)? == .Some("/tmp/timers-2.apk")
+
+        // Client-side repo & cached index tables
+        upsert_repo("http://10.0.2.2:8787", "Local", pub1, true, 2000)?
+        let repos = list_repos()?
+        assert repos.len() == 1
+        save_cached_index("http://10.0.2.2:8787", "{}", "sig", 2000)?
+        assert load_cached_index("http://10.0.2.2:8787")? == .Some("{}")
+    }
+}
