@@ -7,8 +7,8 @@
   "license": "MIT",
   "category": "Utilities",
   "source_url": "https://github.com/bloodbank/blood-bank",
-  "version_code": 1,
-  "version_name": "0.1.0",
+  "version_code": 2,
+  "version_name": "0.2.0",
   "abi": "arm64-v8a",
   "min_sdk": 28,
   "changelog": "Initial Blood Bank Android store release with Ed25519 index verification, Blood capability audit badges, search & category filters, update detection, and repo management."

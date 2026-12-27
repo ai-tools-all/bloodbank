@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bgT" cx="50%" cy="50%" r="58%">
+      <stop offset="0%" stop-color="#280B14"/>
+      <stop offset="65%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#0D0D10"/>
+    </radialGradient>
+    <linearGradient id="arcGrad" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#FF385C"/>
+      <stop offset="100%" stop-color="#C81434"/>
+    </linearGradient>
+    <filter id="tShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" fill="url(#bgT)"/>
+
+  <g filter="url(#tShadow)">
+    <!-- Stopwatch top crown & side pusher -->
+    <rect x="226" y="96" width="60" height="20" rx="10" fill="#E4E4E7"/>
+    <rect x="246" y="114" width="20" height="22" fill="#A1A1AA"/>
+    <rect x="344" y="138" width="34" height="18" rx="9" fill="#DC1F3A" transform="rotate(42 361 147)"/>
+
+    <!-- Dark dial face -->
+    <circle cx="256" cy="276" r="136" fill="#18181D"/>
+    <!-- Subtle inner track ring -->
+    <circle cx="256" cy="276" r="118" fill="none" stroke="#2D2D35" stroke-width="22"/>
+
+    <!-- Active crimson countdown arc (approx 270 deg) -->
+    <path d="M 256 158 A 118 118 0 1 1 138 276"
+          fill="none" stroke="url(#arcGrad)" stroke-width="22" stroke-linecap="round"/>
+
+    <!-- Cardinal tick marks -->
+    <line x1="256" y1="184" x2="256" y2="202" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="6" stroke-linecap="round"/>
+    <line x1="348" y1="276" x2="330" y2="276" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="6" stroke-linecap="round"/>
+    <line x1="256" y1="368" x2="256" y2="350" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="6" stroke-linecap="round"/>
+    <line x1="164" y1="276" x2="182" y2="276" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="6" stroke-linecap="round"/>
+
+    <!-- Bold stopwatch hand -->
+    <line x1="256" y1="276" x2="318" y2="218" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round"/>
+    <!-- Center crimson/white pivot -->
+    <circle cx="256" cy="276" r="16" fill="#FF385C"/>
+    <circle cx="256" cy="276" r="7" fill="#FFFFFF"/>
+  </g>
+</svg>

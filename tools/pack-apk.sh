@@ -53,6 +53,18 @@ mkdir -p "$STAGE/lib/arm64-v8a"
 blood build droid ${BLOOD_BANK_BUILD_FLAGS:---release --opt=z --lto=full} --emit cdylib --target android-arm64 -o "$STAGE/lib/arm64-v8a/libapp.so"
 blood run tools/classes.blood -- "$STAGE/classes.dex" ${BLOOD_BANK_DEX_WANTS:-}
 
+ICON_ATTR=""
+AAPT_EXTRA=()
+if [ -f "$APP_DIR/icon-192.png" ]; then
+  ICON_ATTR='android:icon="@mipmap/icon"'
+  rm -rf "$STAGE.res" "$STAGE.res.zip"
+  mkdir -p "$STAGE.res/mipmap-xxxhdpi"
+  cp "$APP_DIR/icon-192.png" "$STAGE.res/mipmap-xxxhdpi/icon.png"
+  "$BUILD_TOOLS/aapt2" compile --dir "$STAGE.res" -o "$STAGE.res.zip"
+  rm -rf "$STAGE.res"
+  AAPT_EXTRA=(-R "$STAGE.res.zip")
+fi
+
 cat > "$STAGE/AndroidManifest.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -66,6 +78,7 @@ ${EXTRA_PERMS}
       android:enableOnBackInvokedCallback="true"
       android:usesCleartextTraffic="true"
       android:label="${APP_NAME}"
+      ${ICON_ATTR}
       android:extractNativeLibs="false"
       android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
     <activity
@@ -86,7 +99,8 @@ EOF
 
 RAW_APK="$STAGE.raw"
 rm -f "$RAW_APK" "$OUT_APK"
-"$BUILD_TOOLS/aapt2" link -I "$PLATFORM/android.jar" --manifest "$STAGE/AndroidManifest.xml" -o "$RAW_APK"
+"$BUILD_TOOLS/aapt2" link ${AAPT_EXTRA[@]+"${AAPT_EXTRA[@]}"} -I "$PLATFORM/android.jar" --manifest "$STAGE/AndroidManifest.xml" -o "$RAW_APK"
+rm -f "$STAGE.res.zip"
 (cd "$STAGE" && zip -q0r "$RAW_APK" . -x AndroidManifest.xml)
 "$BUILD_TOOLS/zipalign" -f -P 16 4 "$RAW_APK" "$OUT_APK"
 rm -f "$RAW_APK"

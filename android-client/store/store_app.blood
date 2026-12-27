@@ -315,7 +315,7 @@ pub fn filtered_app_indices(apps: Vec<AppListing>, query: str, category: str) ->
     out
 }
 
-/// Trim trailing slashes from a repo URL.
+/// Trim trailing slashes from a repo URL and prepend `http://` when omitted.
 pub fn normalize_repo_url(raw: str) -> str {
     let s = raw.trim()
     let end = s.len()
@@ -325,7 +325,12 @@ pub fn normalize_repo_url(raw: str) -> str {
     if end == 0 {
         return DEFAULT_REPO_URL.clone()
     }
-    s[0..end].clone()
+    let trimmed = s[0..end].clone()
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed
+    } else {
+        "http://$trimmed"
+    }
 }
 
 /// Resolve a relative or absolute APK URL against the active repo base URL.
@@ -992,6 +997,46 @@ priv fn draw_discover_tab(s: State, t: Theme, mut v: bone.View<Msg>) {
     }
 }
 
+priv fn draw_app_icon(mut v: bone.View<Msg>, app_id: str, size: f32, radius: f32, t: Theme) {
+    let icon_bg = bone.rgb(0x141418)
+    let icon_border = if app_id == "org.bloodbank.dialer" {
+        t.emerald.fade(0.35)
+    } else {
+        t.crimson.fade(0.35)
+    }
+    let glyph = size * 0.62
+    v.col("icon", bone.Style {
+        width: size,
+        height: size,
+        radius,
+        background: icon_bg,
+        border_width: 1.0,
+        border_color: icon_border,
+        align: .Center,
+        justify: .Center,
+    }) { v =>
+        v.svg("svg", bone.Svg { width: glyph, height: glyph, vb_width: 24.0, vb_height: 24.0 }, bone.Style { width: glyph, height: glyph }) { v =>
+            if app_id == "org.bloodbank.timers" {
+                v.line("crown", 10.0, 2.5, 14.0, 2.5, bone.Shape { stroke: .Solid(bone.rgb(0xE4E4E7)), stroke_width: 2.0, stroke_cap: .Round })
+                v.circle("track", 12.0, 13.5, 7.5, bone.Shape { fill: .None, stroke: .Solid(bone.rgb(0x2D2D35)), stroke_width: 2.2 })
+                v.path("arc", "M 12 6 A 7.5 7.5 0 1 1 4.5 13.5", bone.Shape { fill: .None, stroke: .Solid(bone.rgb(0xFF385C)), stroke_width: 2.2, stroke_cap: .Round })
+                v.line("hand", 12.0, 13.5, 15.8, 9.8, bone.Shape { stroke: .Solid(bone.WHITE), stroke_width: 2.0, stroke_cap: .Round })
+                v.circle("dot", 12.0, 13.5, 1.5, bone.Shape { fill: .Solid(bone.rgb(0xFF385C)) })
+            } else if app_id == "org.bloodbank.dialer" {
+                v.path("wave1", "M 14.5 5.5 A 4.5 4.5 0 0 1 19.0 10.0", bone.Shape { fill: .None, stroke: .Solid(bone.rgb(0xFF385C)), stroke_width: 1.8, stroke_cap: .Round })
+                v.path("wave2", "M 14.5 2.5 A 7.5 7.5 0 0 1 22.0 10.0", bone.Shape { fill: .None, stroke: .Solid(bone.rgb(0xDC1F3A)), stroke_width: 1.6, stroke_cap: .Round })
+                v.path("handset", "M6.6 10.8a15 15 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.2c1.1.4 2.3.6 3.6.6a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.6 21 3 13.4 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.3.2 2.5.6 3.6a1 1 0 0 1-.3 1l-2.2 2.2z", bone.Shape { fill: .Solid(bone.rgb(0x22C55E)) })
+            } else {
+                v.path("drop", "M12 2.5 C12 2.5 5.5 10.0 5.5 14.8 C5.5 18.7 8.4 21.5 12 21.5 C15.6 21.5 18.5 18.7 18.5 14.8 C18.5 10.0 12 2.5 12 2.5 Z", bone.Shape { fill: .Solid(bone.rgb(0xE11D48)) })
+                v.rect("g1", 8.8, 12.2, 2.7, 2.7, 0.7, 0.7, bone.Shape { fill: .Solid(bone.WHITE) })
+                v.rect("g2", 12.5, 11.7, 2.7, 2.7, 0.7, 0.7, bone.Shape { fill: .Solid(bone.WHITE), fill_opacity: 0.78 })
+                v.rect("g3", 8.8, 15.8, 2.7, 2.7, 0.7, 0.7, bone.Shape { fill: .Solid(bone.WHITE), fill_opacity: 0.88 })
+                v.rect("g4", 12.5, 15.8, 2.7, 2.7, 0.7, 0.7, bone.Shape { fill: .Solid(bone.WHITE) })
+            }
+        }
+    }
+}
+
 priv fn draw_app_card(
     mut v: bone.View<Msg>,
     key: str,
@@ -1012,22 +1057,7 @@ priv fn draw_app_card(
         v.on_press(.OpenDetail(app.id.clone()))
 
         v.row("head", bone.Style { gap: 12.0, align: .Center }) { v =>
-            v.col("icon", bone.Style {
-                width: 44.0,
-                height: 44.0,
-                radius: 12.0,
-                background: t.crimson.fade(0.14),
-                border_width: 1.0,
-                border_color: t.crimson.fade(0.28),
-                align: .Center,
-                justify: .Center,
-            }) { v =>
-                v.lines("ch", app_monogram(app.name), 1, bone.Style {
-                    color: t.crimson,
-                    font_size: 18.0,
-                    weight: .Bold,
-                })
-            }
+            draw_app_icon(mut v, app.id, 46.0, 12.0, t)
 
             v.col("meta", bone.Style { flex: 1.0, gap: 2.0 }) { v =>
                 v.lines("name", app.name, 1, bone.Style {
@@ -1365,22 +1395,7 @@ priv fn draw_detail_page(s: State, t: Theme, mut v: bone.View<Msg>) {
             gap: 14.0,
         }) { v =>
             v.row("top", bone.Style { gap: 14.0, align: .Center }) { v =>
-                v.col("icon", bone.Style {
-                    width: 58.0,
-                    height: 58.0,
-                    radius: 16.0,
-                    background: t.crimson.fade(0.14),
-                    border_width: 1.0,
-                    border_color: t.crimson.fade(0.30),
-                    align: .Center,
-                    justify: .Center,
-                }) { v =>
-                    v.lines("ch", app_monogram(app.name), 1, bone.Style {
-                        color: t.crimson,
-                        font_size: 24.0,
-                        weight: .Bold,
-                    })
-                }
+                draw_app_icon(mut v, app.id, 60.0, 16.0, t)
                 v.col("meta", bone.Style { flex: 1.0, gap: 3.0 }) { v =>
                     v.lines("name", app.name, 2, bone.Style { color: t.ink, font_size: 20.0, weight: .Bold })
                     v.lines("author", "${app.author} • ${app.license}", 1, bone.Style { color: t.muted, font_size: 13.0 })

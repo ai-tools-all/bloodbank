@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#2D0A14"/>
+      <stop offset="65%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#0D0D10"/>
+    </radialGradient>
+    <linearGradient id="dropGrad" x1="28%" y1="12%" x2="76%" y2="92%">
+      <stop offset="0%" stop-color="#FF385C"/>
+      <stop offset="52%" stop-color="#DC1F3A"/>
+      <stop offset="100%" stop-color="#960E28"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.22"/>
+    </linearGradient>
+    <filter id="dropShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed dark obsidian backdrop for Android adaptive masks -->
+  <rect width="512" height="512" fill="url(#bgGlow)"/>
+
+  <!-- Subtle architectural concentric ring -->
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="2"/>
+
+  <!-- Sculpted crimson Blood droplet centered in safe zone -->
+  <g filter="url(#dropShadow)">
+    <path d="M256 96 C256 96 146 218 146 296 C146 359 195.2 410 256 410 C316.8 410 366 359 366 296 C366 218 256 96 256 96 Z"
+          fill="url(#dropGrad)"/>
+    <path d="M256 99 C256 99 149 219 149 296 C149 357.3 196.9 407 256 407 C315.1 407 363 357.3 363 296 C363 219 256 99 256 99 Z"
+          fill="none" stroke="url(#rimGrad)" stroke-width="4"/>
+  </g>
+
+  <!-- Clean 2x2 app-store tile vault grid inside the droplet -->
+  <g transform="translate(204, 248)">
+    <rect x="0" y="0" width="44" height="44" rx="12" fill="#FFFFFF" fill-opacity="0.96"/>
+    <rect x="60" y="-6" width="44" height="44" rx="12" fill="#FFFFFF" fill-opacity="0.78"/>
+    <rect x="0" y="58" width="44" height="44" rx="12" fill="#FFFFFF" fill-opacity="0.88"/>
+    <rect x="58" y="58" width="44" height="44" rx="12" fill="#FFFFFF" fill-opacity="0.96"/>
+  </g>
+</svg>
