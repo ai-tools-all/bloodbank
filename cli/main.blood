@@ -282,7 +282,7 @@ pub fn main() -> u8 {
         if cmd == "keygen" {
             return cmd_keygen(args)
         }
-        let fetch_cfg = http.ClientFetchConfig.default().with_allow_http(true)
+        let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
         provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
             if cmd == "publish" {
                 return cmd_publish(args)
