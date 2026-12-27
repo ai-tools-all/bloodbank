@@ -1,0 +1,115 @@
+namespace bone
+
+@derive(Eq)
+enum NavMsg { Done, Saved, Up, Typed(str) }
+
+struct Nav {
+    look: Presentation = .Push
+    scrolls: bool = false
+    open: bool = true
+    paper: Color = Color { argb: 0 }
+    foot: f32 = 20.0
+    name: str = ""
+}
+
+priv fn draw_nav(s: Nav, mut v: View<NavMsg>) {
+    v.stack("nav") { v =>
+        v.screen("home", Screen { title: "Home", background: s.paper }) { v => v.text("label", "Home", Style {}) }
+        if s.open {
+            v.screen("top", Screen { title: "Top", presentation: s.look, right: "Save", background: s.paper }) { v =>
+                v.on_back(.Done)
+                v.on_right(.Saved)
+                if s.scrolls {
+                    let padding_bottom = v.env.bottom + s.foot
+                    v.scroll("page", Style { padding_bottom }) { v =>
+                        v.text("label", "Top", Style {})
+                        v.field("name", s.name, Field {}, Style {}) { move t => .Typed(move t) }
+                        v.col("up", Style {}) { v =>
+                            v.on_press(.Up)
+                            v.text("label", "Up", Style {})
+                        }
+                    }
+                } else {
+                    v.text("label", "Top", Style {})
+                }
+            }
+        }
+    }
+}
+
+priv fn on_nav(mut s: Nav, move msg: NavMsg, mut cmds: Cmds<NavMsg>) {
+    match move msg {
+        .Done => { s.open = false }
+        .Saved => { s.open = false }
+        .Up => cmds.scroll_to("nav/top/page", 0.0)
+        .Typed(t) => { s.name = move t }
+    }
+}
+
+test "every page has its title and its words" {
+    for platform in [Platform.Ios, Platform.Android] {
+        for look in [Presentation.Push, Presentation.Modal, Presentation.Sheet, Presentation.FullScreen] {
+            let t = Test.open_in<Nav, NavMsg>(Nav { look }, Env { platform }, draw_nav, on_nav)
+            assert t.text("nav/top/label") == "Top"
+            assert t.text("nav/home/label") == "Home"
+            assert t.has("nav/top/~title") == !(look is .Sheet)
+        }
+    }
+}
+
+test "a page is not see-through" {
+    let light = Test.open<Nav, NavMsg>(Nav {}, draw_nav, on_nav)
+    assert light.prop("nav/home", "backgroundColor") == "#${WHITE.argb}"
+    let dark = Test.open_in<Nav, NavMsg>(Nav {}, Env { dark: true }, draw_nav, on_nav)
+    assert dark.prop("nav/home", "backgroundColor") == "#${BLACK.argb}"
+    let paper = rgb(0xF3F4F6)
+    let own = Test.open<Nav, NavMsg>(Nav { paper }, draw_nav, on_nav)
+    assert own.prop("nav/top/~header", "backgroundColor") == "#${paper.argb}"
+}
+
+test "the first page has no way back, the next one does" {
+    let t = Test.open<Nav, NavMsg>(Nav {}, draw_nav, on_nav)
+    assert !t.has("nav/home/back")
+    t.wait(1500.0)
+    t.tap("nav/top/back")
+    assert !t.has("nav/top")
+    assert !t.screen.back
+}
+
+test "a header button closes the page" {
+    let t = Test.open<Nav, NavMsg>(Nav { look: .Modal }, draw_nav, on_nav)
+    t.wait(1500.0)
+    t.tap("nav/top/right")
+    assert !t.has("nav/top")
+}
+
+test "the dark part above a sheet closes it" {
+    let t = Test.open<Nav, NavMsg>(Nav { look: .Sheet }, draw_nav, on_nav)
+    assert t.has("nav/top/~grabber")
+    assert !t.has("nav/top/~header")
+    t.wait(1500.0)
+    t.tap("nav/top/~shade")
+    assert !t.has("nav/top")
+}
+
+test "scrolling to the top goes to zero on both phones" {
+    for platform in [Platform.Ios, Platform.Android] {
+        let t = Test.open_in<Nav, NavMsg>(Nav { scrolls: true }, Env { platform }, draw_nav, on_nav)
+        t.wait(1500.0)
+        t.scroll_to("nav/top/page", 300.0)
+        t.tap("nav/top/page/up")
+        assert t.screen.commands[0].ends_with("scrollTo [0.0,0.0,true]")
+    }
+}
+
+test "a sheet is not wider than it should be, and a phone's is as wide as the phone" {
+    // width, height, and what is left free at each side
+    for (width, height, beside) in [(393.0f32, 852.0f32, 0.0f32), (956.0, 440.0, 0.0), (1032.0, 1376.0, 226.0), (1376.0, 1032.0, 398.0), (507.0, 1032.0, 0.0)] {
+        let t = Test.open_in<Nav, NavMsg>(Nav { look: .Sheet }, Env { width, height }, draw_nav, on_nav)
+        t.wait(1500.0)
+        assert t.prop("nav/top/~page", "left") == "$beside" && t.prop("nav/top/~page", "right") == "$beside"
+        assert t.prop("nav/top/~grabber", "left") == "${width / 2.0 - beside - 16.0}"
+        t.tap("nav/top/~shade")
+        assert !t.has("nav/top")
+    }
+}

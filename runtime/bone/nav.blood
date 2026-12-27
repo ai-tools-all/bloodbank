@@ -1,0 +1,156 @@
+namespace bone
+
+@derive(Copy, Eq)
+pub enum Presentation { Push, Modal, Sheet, FullScreen }
+
+pub struct Screen {
+    pub title: str = ""
+    pub large_title: bool = false
+    pub header: bool = true
+    pub back: str = ""
+    pub right: str = ""
+    pub left: str = ""
+    pub presentation: Presentation = .Push
+    pub half: bool = false
+    pub tint: Color = Color { argb: 0 }
+    pub bar: Color = Color { argb: 0 }
+    pub title_color: Color = Color { argb: 0 }
+    pub background: Color = Color { argb: 0 }
+}
+
+pub struct Parts {
+    right: u32 = NONE
+    left: u32 = NONE
+}
+
+/// A sheet is at most this wide. On a wider screen, such as an iPad's, it stands in the middle. A phone on its side is wide but low:
+/// there it keeps the whole width.
+pub const SHEET_MOST: f32 = 580.0
+priv const PHONE_LOW: f32 = 480.0
+
+priv const FILL: Style = Style { position: .Absolute, left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+
+/// Pages on top of each other. They are ordinary views, so they look and move the same on both phones.
+pub fn View.stack<Msg>(mut v: View<Msg>, key: str, body: |mut View<Msg>| -> ()) {
+    let _ = v.begin(key, V_VIEW, Style { flex: 1.0, overflow: .Hidden })
+    defer v.close()
+    if !v.skips() { body(mut v) }
+}
+
+pub fn View.screen<Msg>(mut v: View<Msg>, key: str, s: Screen, body: |mut View<Msg>| -> ()) {
+    let android = v.env.platform is .Android
+    let sheet = s.presentation is .Sheet
+    let beside = if sheet && v.env.height > PHONE_LOW && v.env.width > SHEET_MOST { (v.env.width - SHEET_MOST) / 2.0 } else { 0.0 }
+    let fill = if s.background.argb != 0 { s.background } else if sheet && v.env.dark { rgb(0x1C1C1E) } else { v.paper() }
+    let id = v.id(key)
+    // The first page is there from the beginning. The others arrive: from the side, or from below.
+    let first = v.parent().to_u64() + 1 == v.tree.nodes.len()
+    let away = if first { 0.0 } else { v.arrive(id) }
+    let side = s.presentation is .Push
+    let i = v.begin(key, V_VIEW, Style {
+        background: if sheet { BLACK.fade(0.4 * (1.0 - away)) } else { fill }
+        move_x: if side { away * v.env.width } else { 0.0 }
+        move_y: if side || sheet { 0.0 } else { away * v.env.height }, ..FILL
+    })
+    v.tree.nodes[i.to_u64()].flags |= F_SCREEN
+    let bar = if s.header && !sheet { v.env.top + (if android { 56.0 } else { 44.0 }) + (if s.large_title { 52.0 } else { 0.0 }) } else { 0.0 }
+    if sheet {
+        let high = v.env.height * (if s.half { 0.5 } else { 0.93 })
+        // The dark part around the sheet closes it.
+        v.space("~shade", Style { position: .Absolute, left: 0.0, right: 0.0, top: 0.0, height: if beside > 0.0 { v.env.height } else { v.env.height - high } })
+        let _ = v.wrap("~page", V_VIEW, Style {
+            position: .Absolute, left: beside, right: beside, bottom: 0.0, height: high, background: fill, radius: 28.0, overflow: .Hidden
+            move_y: away * high, padding_top: 24.0
+        })
+    } else {
+        let _ = v.wrap("~page", V_VIEW, Style { position: .Absolute, left: 0.0, right: 0.0, top: bar, bottom: 0.0 })
+    }
+    let outer = std.mem.replace(mut v.parts, Parts {})
+    let outer_bar = v.bar
+    // What is in a narrow sheet sees the width it has.
+    let whole = v.env
+    if beside > 0.0 { v.env = Env { width: SHEET_MOST, left: 0.0, right: 0.0, ..whole } }
+    if !v.skips() { body(mut v) }
+    v.env = whole
+    let parts = std.mem.replace(mut v.parts, move outer)
+    let icons = v.bar
+    v.bar = outer_bar
+    v.top_bar = .Some(icons)
+    if sheet {
+        let gray = if v.env.dark { WHITE.fade(0.35) } else { BLACK.fade(0.25) }
+        v.space("~grabber", Style { position: .Absolute, top: 10.0, left: v.env.width / 2.0 - beside - 16.0, width: 32.0, height: 4.0, radius: 2.0, background: gray })
+    }
+    v.close()
+    let back = v.tree.nodes[i.to_u64()].signal
+    if sheet {
+        let shade = v.tree.find(id.child("~shade"))
+        if back != NONE && shade != NONE {
+            v.tree.nodes[shade.to_u64()].press = back
+            v.tree.nodes[shade.to_u64()].flags |= F_PRESS
+        }
+    } else if s.header {
+        v.header(s, parts, if s.bar.argb != 0 { s.bar } else { fill }, bar, if first { NONE } else { back }, android)
+    }
+    v.close()
+}
+
+/// 1 when a page is new, then down to 0.
+priv fn View.arrive<Msg>(mut v: View<Msg>, id: Id) -> f32 {
+    let spring = id.child("~arrive")
+    let known = false
+    for s in v.springs { if s.id == spring { known = true } }
+    if !known && v.probe.kind == P_NONE { v.start_spring(spring, 1.0) }
+    let x = v.spring_at(spring, 0.0, Motion { stiffness: 320.0, damping: 36.0 })
+    if x < 0.0 { 0.0 } else { x }
+}
+
+priv fn View.header<Msg>(mut v: View<Msg>, s: Screen, parts: Parts, bar: Color, high: f32, back: u32, android: bool) {
+    let row = if android { 56.0 } else { 44.0 }
+    let turned = HAS_RTL && v.is_rtl()
+    let ink = if s.title_color.argb != 0 { s.title_color } else { v.ink() }
+    let tint = if s.tint.argb != 0 { s.tint } else if android { v.ink() } else { rgb(0x007AFF) }
+    let _ = v.wrap("~header", V_VIEW, Style { position: .Absolute, left: 0.0, right: 0.0, top: 0.0, height: high, padding_top: v.env.top, background: bar })
+    let _ = v.wrap("~bar", V_VIEW, Style { height: row, dir: .Row, align: .Center, padding_left: 8.0 + v.env.left, padding_right: 8.0 + v.env.right })
+    // An iPhone has the title in the middle, between two sides of one width. Android has it at the left.
+    let _ = v.wrap("~left", V_VIEW, if android { Style { dir: .Row, align: .Center } } else { Style { dir: .Row, align: .Center, flex: 1.0 } })
+    if s.left.len() > 0 {
+        v.part("left", s.left, parts.left, tint, false)
+    } else if back != NONE {
+        v.part("back", if turned { rtl_back(android, s.back) } else if android { "\u{2190}" } else if s.back.len() > 0 { "\u{2039} ${s.back}" } else { "\u{2039}" }, back, tint, true)
+    }
+    v.close()
+    if !s.large_title {
+        let place: TextAlign = if android && turned { .Right } else if android { .Left } else { .Center }
+        v.lines("~title", s.title, 1, Style {
+            font_size: if android { 20.0 } else { 17.0 }, weight: .Semibold, color: ink, text_align: place
+            flex: if android { 1.0 } else { UNSET }, padding_x: UNSET, margin_x: 8.0
+        })
+    }
+    let _ = v.wrap("~right", V_VIEW, if android { Style { dir: .Row, align: .Center } } else { Style { dir: .Row, align: .Center, justify: .End, flex: 1.0 } })
+    if s.right.len() > 0 { v.part("right", s.right, parts.right, tint, false) }
+    v.close()
+    v.close()
+    if s.large_title { v.lines("~title", s.title, 1, Style { font_size: 34.0, weight: .Bold, color: ink, margin_x: 20.0 }) }
+    v.close()
+}
+
+priv fn View.part<Msg>(mut v: View<Msg>, key: str, label: str, msg: u32, tint: Color, arrow: bool) {
+    let b = v.begin(key, V_VIEW, Style { padding_x: 10.0, padding_y: 6.0, press_opacity: 0.4 })
+    if msg != NONE {
+        v.tree.nodes[b.to_u64()].press = msg
+        v.pressable(b.to_u64())
+    }
+    if arrow { v.label("Back") }
+    v.text("label", label, Style { font_size: if arrow { 24.0 } else { 17.0 }, weight: .Semibold, color: tint })
+    v.close()
+}
+
+pub fn View.on_back<Msg>(mut v: View<Msg>, move msg: Msg) {
+    let i = v.parent()
+    while i != NONE && v.tree.nodes[i.to_u64()].flags & F_SCREEN == 0 { i = v.tree.nodes[i.to_u64()].parent }
+    if i != NONE { v.tree.nodes[i.to_u64()].signal = v.keep(move msg) }
+}
+
+pub fn View.on_right<Msg>(mut v: View<Msg>, move msg: Msg) { v.parts.right = v.keep(move msg) }
+
+pub fn View.on_left<Msg>(mut v: View<Msg>, move msg: Msg) { v.parts.left = v.keep(move msg) }

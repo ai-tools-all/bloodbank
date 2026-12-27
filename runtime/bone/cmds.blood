@@ -1,0 +1,185 @@
+namespace bone
+
+pub enum Cmd<Msg> {
+    Send { msg: Msg }
+    After { ms: f32, msg: Msg }
+    Focus { id: Id }
+    Blur
+    ScrollTo { id: Id, x: f32, y: f32, animated: bool }
+    ToRow { id: Id, row: u64 }
+    Cancel { id: Id }
+    Animate { ms: f32, bouncy: bool }
+    Call { module: str, method: str, args: str }
+    Ask { title: str, message: str, choices: Vec<Choice<Msg>> }
+}
+
+pub struct Choice<Msg> {
+    pub label: str
+    pub msg: Msg
+    pub danger: bool = false
+    pub cancel: bool = false
+}
+
+pub struct Cmds<Msg> {
+    list: Vec<Cmd<Msg>> = []
+    now: i64 = 0
+    offset: i64 = 0
+}
+
+pub fn Cmds.time<Msg>(c: Cmds<Msg>) -> i64 { c.now }
+
+pub fn Cmds.clock<Msg>(c: Cmds<Msg>) -> Clock { Clock.at(c.now, c.offset) }
+
+pub fn Cmds.send<Msg>(mut c: Cmds<Msg>, move msg: Msg) { c.list.push(.Send { msg: move msg }) }
+
+pub fn Cmds.after<Msg>(mut c: Cmds<Msg>, ms: f32, move msg: Msg) { c.list.push(.After { ms, msg: move msg }) }
+
+pub fn Cmds.focus<Msg>(mut c: Cmds<Msg>, path: str) { c.list.push(.Focus { id: Id.of(path) }) }
+
+pub fn Cmds.blur<Msg>(mut c: Cmds<Msg>) { c.list.push(.Blur) }
+
+pub fn Cmds.scroll_to<Msg>(mut c: Cmds<Msg>, path: str, y: f32) {
+    c.list.push(.ScrollTo { id: Id.of(path), x: 0.0, y, animated: true })
+}
+
+/// Shows this row of a `View.feed` at the top, or as far up as the list goes.
+pub fn Cmds.scroll_to_row<Msg>(mut c: Cmds<Msg>, path: str, row: u64) { c.list.push(.ToRow { id: Id.of(path), row }) }
+
+/// Shows the last row of a `View.feed`, also one that this message has just added.
+pub fn Cmds.scroll_to_end<Msg>(mut c: Cmds<Msg>, path: str) { c.list.push(.ToRow { id: Id.of(path), row: NO_ROW - 1 }) }
+
+/// Lets a screen reader say something that only the eyes would notice, such as "Saved". Without one, nothing happens.
+pub fn Cmds.announce<Msg>(mut c: Cmds<Msg>, text: str) {
+    let args = quoted(text)
+    c.call("reader", "say", "[$args]")
+}
+
+pub fn Cmds.animate<Msg>(mut c: Cmds<Msg>) { c.list.push(.Animate { ms: 280.0, bouncy: false }) }
+
+pub fn Cmds.animate_bouncy<Msg>(mut c: Cmds<Msg>) { c.list.push(.Animate { ms: 480.0, bouncy: true }) }
+
+pub fn Cmds.call<Msg>(mut c: Cmds<Msg>, module: str, method: str, args: str) {
+    c.list.push(.Call { module: module.clone(), method: method.clone(), args: args.clone() })
+}
+
+@derive(Copy, Eq)
+pub enum Haptic { Light, Medium, Heavy, Success, Warning, Error, Select }
+
+pub fn Cmds.haptic<Msg>(mut c: Cmds<Msg>, kind: Haptic) {
+    let name = match kind {
+        .Light => "light"
+        .Medium => "medium"
+        .Heavy => "heavy"
+        .Success => "success"
+        .Warning => "warning"
+        .Error => "error"
+        .Select => "select"
+    }
+    let args = quoted(name)
+    c.call("haptics", "play", "[$args]")
+}
+
+/// Starts the app's `Sound`, softly.
+pub fn Cmds.play<Msg>(mut c: Cmds<Msg>) { c.call("sound", "play", "[]") }
+
+/// Fades the sound out, then stops it.
+pub fn Cmds.pause<Msg>(mut c: Cmds<Msg>) { c.call("sound", "pause", "[]") }
+
+/// Turns one of the 64 knobs that the app's `Sound` reads.
+pub fn Cmds.knob<Msg>(mut c: Cmds<Msg>, at: u32, value: f32) { c.call("sound", "knob", "[$at,$value]") }
+
+/// Lets the sound play for so many seconds, the last `fade` of them ever softer. It ends also while the phone is locked, and then
+/// `View.on_sound` hears of it. A pause holds the count. 0 seconds takes the timer back.
+pub fn Cmds.sound_end<Msg>(mut c: Cmds<Msg>, seconds: f32, fade: f32) { c.call("sound", "end", "[$seconds,$fade]") }
+
+/// What the lock screen shows while the sound plays: a title and a line below it.
+pub fn Cmds.sound_info<Msg>(mut c: Cmds<Msg>, title: str, line: str) {
+    let t = quoted(title)
+    let l = quoted(line)
+    c.call("sound", "info", "[$t,$l]")
+}
+
+/// More for the lock screen's player: a picture, and how much of the sleep timer is left. The first of `pictures` fills the square, up to
+/// three others stand in front of it. They are files of the app's assets. 0 `seconds` means that there is no timer. iPhone only so far.
+pub fn Cmds.sound_card<Msg>(mut c: Cmds<Msg>, pictures: Vec<str>, seconds: f32, left: f32) {
+    let list = ""
+    for p in pictures { list.push(",${quoted(p)}") }
+    c.call("sound", "card", "[$seconds,$left$list]")
+}
+
+/// Plays together with the music or podcast of another app instead of ending it.
+pub fn Cmds.sound_beside<Msg>(mut c: Cmds<Msg>, on: bool) { c.call("sound", "beside", "[$on]") }
+
+/// Whether the iPhone shows its own player on the lock screen, as it does by itself. Without it an app has the place for a Live Activity.
+/// The music of other apps still stops at the start, but what starts later plays along, and the buttons of headphones do not reach the app.
+pub fn Cmds.sound_player<Msg>(mut c: Cmds<Msg>, on: bool) { c.call("sound", "player", "[$on]") }
+
+/// Keeps the screen on while this app is on it, such as for a clock beside the bed.
+pub fn Cmds.keep_awake<Msg>(mut c: Cmds<Msg>, on: bool) { c.call("screen", "awake", "[$on]") }
+
+/// How bright the screen is while this app is on it, from 0 to 1. Below 0 gives back what the person had, and so does leaving the app.
+pub fn Cmds.dim<Msg>(mut c: Cmds<Msg>, level: f32) {
+    let to = if level < 0.0 { -1.0f32 } else { std.num.min(level, 1.0) }
+    c.call("screen", "dim", "[$to]")
+}
+
+/// Rings once, when the clock next shows this time, also while the phone is locked or silent. There is one alarm: a new one takes the place
+/// of the old. Whether the phone really took it comes to `View.on_news`: "alarm set", "alarm denied", "alarm missing" or "alarm failed".
+pub fn Cmds.alarm_set<Msg>(mut c: Cmds<Msg>, hour: i64, minute: i64, title: str) {
+    let t = quoted(title)
+    c.call("alarm", "set", "[$hour,$minute,$t]")
+}
+
+pub fn Cmds.alarm_off<Msg>(mut c: Cmds<Msg>) { c.call("alarm", "off", "[]") }
+
+/// Shows a notification after so many seconds, also when the app is closed by then; 0 is at once. A new one with the same `id` takes the
+/// place of the old. The first one asks the person for permission. `View.on_news` hears "opened ID" when it is tapped, "notify denied"
+/// when it may not show, and "notify missing" when the app's Info.plist does not say `BoneNotify`.
+pub fn Cmds.notify<Msg>(mut c: Cmds<Msg>, id: str, title: str, text: str, seconds: f32) {
+    let t = quoted_three(id, title, text)
+    c.call("notify", "set", "[${std.num.max(seconds, 0.0)},-1,$t]")
+}
+
+/// The same every day at this time, until `notify_cancel`.
+pub fn Cmds.notify_daily<Msg>(mut c: Cmds<Msg>, id: str, title: str, text: str, hour: i64, minute: i64) {
+    let t = quoted_three(id, title, text)
+    c.call("notify", "set", "[0,${hour * 60 + minute},$t]")
+}
+
+/// Takes a notification back, whether it waits or already shows.
+pub fn Cmds.notify_cancel<Msg>(mut c: Cmds<Msg>, id: str) {
+    let t = quoted(id)
+    c.call("notify", "off", "[$t]")
+}
+
+priv fn quoted_three(a: str, b: str, c: str) -> str { "${quoted(a)},${quoted(b)},${quoted(c)}" }
+
+pub fn Cmds.open_url<Msg>(mut c: Cmds<Msg>, url: str) {
+    let args = quoted(url)
+    c.call("linking", "openURL", "[$args]")
+}
+
+pub fn Cmds.share<Msg>(mut c: Cmds<Msg>, text: str) {
+    let args = quoted(text)
+    c.call("share", "text", "[$args]")
+}
+
+pub fn Cmds.copy_text<Msg>(mut c: Cmds<Msg>, text: str) {
+    let args = quoted(text)
+    c.call("clipboard", "copy", "[$args]")
+}
+
+pub fn Cmds.log<Msg>(mut c: Cmds<Msg>, text: str) {
+    let args = quoted(text)
+    c.call("console", "log", "[$args]")
+}
+
+pub fn Cmds.save<Msg>(mut c: Cmds<Msg>, name: str, value: str) {
+    let k = quoted(name)
+    let v = quoted(value)
+    c.call("storage", "set", "[$k,$v]")
+}
+
+pub fn Cmds.ask<Msg>(mut c: Cmds<Msg>, title: str, message: str, move choices: Vec<Choice<Msg>>) {
+    c.list.push(.Ask { title: title.clone(), message: message.clone(), choices: move choices })
+}

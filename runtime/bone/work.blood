@@ -1,0 +1,59 @@
+/// What becomes of an answer from the internet on the iPhone: a picture or a text. The way there is in `net_phone.blood`. The result comes
+/// back to the main thread as news. `Job` is the same as on Android.
+namespace bone
+
+priv const UTF8: u64 = 4
+
+pub fn Host.begin_work<S, Msg>(mut h: Host<S, Msg>, token: u32, slot: u64, serial: u64, texts: Vec<str>) needs { Kit, std.Unsafe } {
+    if !HAS_NET { return }
+    let at = Kit.memory(7, 8)
+    std.ffi.MutPtr.from_raw<Job>(at).write(Job { token: token.to_u64(), slot, serial, words: 0, count: 0, status: 0, result: 0 })
+    h.net_begin(at, token, net_ask(texts))
+}
+
+pub fn end_work(at: u64) needs { Kit, std.Unsafe } {
+    let j = job_at(at)
+    if j.words != 0 { Kit.release(Obj { raw: j.words }) }
+    if j.result != 0 { Kit.release(Obj { raw: j.result }) }
+    Kit.give_back(at)
+}
+
+/// The answer to a job is here, on any thread. A text says why when there is none.
+pub fn do_work(at: u64, a: NetAnswer) needs { Kit, std.Unsafe } {
+    let j = job_at(at)
+    j.status = a.status
+    if j.token == 0 {
+        if HAS_PIC { j.result = pic_from_net(j.slot, a.bytes, a.from) }
+    } else if a.status == 0 {
+        j.result = Kit.hold(words(a.why)).raw
+    } else if a.bytes != 0 {
+        j.result = Kit.text_of(Kit.alloc(Kit.class(c"NSString")), Obj { raw: a.bytes }, UTF8)
+    }
+    std.ffi.MutPtr.from_raw<Job>(at).write(j)
+}
+
+/// Tells the page, from any thread.
+pub fn work_ends(root: u64, at: u64) needs { Kit } { Kit.on_main(Obj { raw: root }, Kit.sel(c"boneDone:"), Kit.big_number(Kit.class(c"NSNumber"), at), false) }
+
+/// What UIKit calls when an answer is chosen: a block of Objective-C with the page and the answer in it, see `block.blood`. Whoever made it
+/// drops it with `Kit.drop_block` once iOS has it. iOS keeps it as long as it can still be called, and then its memory is given back.
+pub fn answer_block(root: u64, call: u64, token: u32, pick: u64) -> u64 needs { Kit, std.Unsafe } {
+    let first = Kit.memory(8, 8)
+    fix_block_write(first, Kit.symbol(-2, c"_NSConcreteStackBlock"), call, root, pick << 32 | token.to_u64())
+    let b = Kit.copy_block(first)
+    if b != 0 { fix_block_own(b) }
+    Kit.give_back(first)
+    b
+}
+
+pub fn answered(block: u64) needs { Kit, std.Unsafe } {
+    let root = std.ffi.MutPtr.from_raw<u64>(block + 32).read()
+    let what = std.ffi.MutPtr.from_raw<u64>(block + 40).read()
+    Kit.on_main(Obj { raw: root }, Kit.sel(c"bonePick:"), Kit.big_number(Kit.class(c"NSNumber"), what), false)
+}
+
+/// The keyboard tells when it moves.
+pub fn listen_keys(root: u64) needs { Kit } {
+    let from = Kit.center(Kit.class(c"NSNotificationCenter"))
+    Kit.listen(from, Obj { raw: root }, Kit.sel(c"boneKeys:"), words("UIKeyboardWillChangeFrameNotification"), 0)
+}

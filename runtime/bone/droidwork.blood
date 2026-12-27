@@ -1,0 +1,55 @@
+/// What becomes of an answer from the internet on Android: a picture or a text, made on a thread of the pool. The way there is in
+/// `net_droid.blood`. The result comes back to the main thread as news.
+namespace bone
+
+pub const AT_WORK: u32 = 21
+pub const AT_DONE: u32 = 22
+
+priv const TEXT_FROM: Java = Java { at: 2153, on: c"java/lang/String", name: c"<init>", sig: c"([BLjava/lang/String;)V" }
+
+/// One piece of work. `token` waits for a reply, or else `slot` waits for a picture. `words` is a Java list of texts.
+@repr(C) @derive(Copy)
+pub struct Job { pub token: u64, pub slot: u64, pub serial: u64, pub words: u64, pub count: u64, pub status: u64, pub result: u64 }
+
+pub fn DroidHost.begin_job<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, slot: u64, serial: u64, texts: Vec<str>) needs { Vm, std.Unsafe } {
+    if !HAS_NET { return }
+    let d = h.d
+    let list: Vec<u64> = []
+    for s in texts { list.push(d.words(s)) }
+    let words = d.hold(d.list(c"java/lang/String", list))
+    let at = Vm.room(7, 8)
+    std.ffi.MutPtr.from_raw<Job>(at).write(Job { token: token.to_u64(), slot, serial, words, count: list.len(), status: 0, result: 0 })
+    h.net_begin(at, token, net_ask(texts))
+}
+
+pub fn job_at(at: u64) -> Job needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Job>(at).read() }
+
+pub fn Droid.end_job(d: Droid, at: u64) needs { Vm, std.Unsafe } {
+    let j = job_at(at)
+    d.let_go(j.words)
+    d.let_go(j.result)
+    Vm.give_back(at)
+}
+
+/// On a thread of the pool. For the words see `net_ask`.
+pub fn Droid.work(d: Droid, at: u64) needs { Vm, std.Unsafe } {
+    if !HAS_NET { return }
+    let j = job_at(at)
+    d.frame()
+    let texts: Vec<str> = []
+    for i in 0..j.count { texts.push(d.str(d.item(j.words, i))) }
+    let stop = j.result
+    j.result = if HAS_PIC && j.token == 0 { d.pic_from_disk(j.slot) } else { 0 }
+    let a = if j.result != 0 { NetAnswer {} } else { d.net_fetch(net_ask(texts), stop) }
+    j.status = a.status
+    if j.token == 0 {
+        if HAS_PIC && j.result == 0 { j.result = d.pic_from_net(j.slot, a.from, a.bytes, a.status) }
+    } else if a.status == 0 {
+        j.result = d.hold(d.words(a.why))
+    } else if a.bytes != 0 {
+        j.result = d.hold(d.make(TEXT_FROM, [a.bytes, d.words("UTF-8")]))
+    }
+    std.ffi.MutPtr.from_raw<Job>(at).write(j)
+    d.later(AT_DONE, at, 0)
+    d.end_frame()
+}
