@@ -8,6 +8,10 @@ Curated ecosystem references for Blood Bank (distribution, native Android runtim
 - **Build With Blood** — https://buildwithblood.com/
   - Community showcase of apps, runtimes, and tools built in Blood.
 
+## Durable Execution
+- **Notation Durable for Blood** — https://notation.dev/durable/blood/core/introduction
+  - Workflow and state library for Blood on SQLite (pre-alpha, Blood 0.0.23+). Local copy: `docs/notation-durable-blood-introduction.md`.
+
 ## Mobile Runtimes & Expo-Style Architecture
 - **Bone Native** — https://github.com/tuancookiez-hub/bone-native (MIT)
   - Pure-Blood native Android & iOS UI runtime with zero Java/Kotlin/Node/JS files, pure-Blood DEX generator (`classes.blood`), 16 KB page-size verifier, live reload, and signed OTA updates. Vendored directly under `runtime/` (not imported as an external library).
