@@ -53,20 +53,20 @@ priv struct BankWork {
 
 
 priv fn bank_json_escape(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     for i in 0..s.len() {
         let b = s.byte(i)
         if b == '"' {
-            out.push("\\\"")
+            out.push_str("\\\"")
         } else if b == '\\' {
-            out.push("\\\\")
+            out.push_str("\\\\")
         } else if b == '\n' {
-            out.push("\\n")
-        } else if b >= 32u8 {
-            out.push(s[i..i + 1])
+            out.push_str("\\n")
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
         }
     }
-    out
+    out.into_str_lossy()
 }
 
 priv fn Droid.bank_list_installed_json(d: Droid) -> str needs { Vm, std.Unsafe } {
@@ -219,13 +219,11 @@ priv fn Droid.bank_install_on_worker(d: Droid, app_id: str, url: str, expected_s
     let fault: u64 = 0
     let sess_id_u = d.attempt(installer, BANK_CREATE_SESS, JAVA_INT, [params], mut fault)
     if fault != 0 {
-        d.let_go(fault)
         return (false, "install_failed")
     }
     let sess_id = (sess_id_u & 0xFFFF_FFFF).to_u32().to_i32()
     let sess = d.attempt(installer, BANK_OPEN_SESS, JAVA_OBJECT, [ji(sess_id)], mut fault)
     if fault != 0 || sess == 0 {
-        if fault != 0 { d.let_go(fault) }
         return (false, "install_failed")
     }
 
@@ -236,7 +234,6 @@ priv fn Droid.bank_install_on_worker(d: Droid, app_id: str, url: str, expected_s
         let _ = d.attempt(out, OUT_CLOSE, JAVA_NOTHING, [0], mut fault)
     }
     if fault != 0 {
-        d.let_go(fault)
         d.run(sess, BANK_CLOSE_SESS, [0])
         return (false, "install_failed")
     }
@@ -256,7 +253,6 @@ priv fn Droid.bank_install_on_worker(d: Droid, app_id: str, url: str, expected_s
     let _ = d.attempt(sess, BANK_COMMIT, JAVA_NOTHING, [sender], mut fault)
     d.run(sess, BANK_CLOSE_SESS, [0])
     if fault != 0 {
-        d.let_go(fault)
         return (false, "install_failed")
     }
     (true, "prompted")

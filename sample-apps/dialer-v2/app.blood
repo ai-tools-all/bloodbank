@@ -116,18 +116,30 @@ pub enum Msg {
 
 /// Normalize phone digits for loose matching across country codes / formatting.
 pub fn phone_digits(raw: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(raw.len())
     for i in 0..raw.len() {
         let b = raw.byte(i)
         if b >= '0' && b <= '9' {
-            out.push(raw[i..i + 1])
+            out.push_byte(b)
         }
     }
-    if out.len() > 10 {
-        out[out.len() - 10..out.len()].clone()
+    let digits = out.into_str_lossy()
+    if digits.len() > 10 {
+        digits[digits.len() - 10..digits.len()].clone()
     } else {
-        out
+        digits
     }
+}
+
+priv fn pop_utf8_char(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let end = s.len() - 1
+    while end > 0 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1
+    }
+    s[0..end].clone()
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -245,7 +257,6 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
         .Bootstrap => {
             s.perm_seq += 1
             s.requesting_perms = true
-            start_sync(mut s)
         }
         .RequestPerms => {
             s.perm_seq += 1
@@ -352,7 +363,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
         }
         .Backspace => {
             if !s.dialed.is_empty() {
-                s.dialed = s.dialed[0..s.dialed.len() - 1].clone()
+                s.dialed = pop_utf8_char(s.dialed)
                 cmds.haptic(.Light)
             }
         }
@@ -610,10 +621,11 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
                     padding_x: 8.0,
                     padding_y: 2.0,
                 }) { mut v =>
-                    v.text("v", "v2.0.0", bone.Style { color: t.crimson, font_size: 11.0, weight: .Semibold, font: .Mono })
+                    v.text("v", "v2.0.1", bone.Style { color: t.crimson, font_size: 11.0, weight: .Semibold, font: .Mono })
                 }
             }
-            v.button("sync", "Sync", .SyncAll, bone.Style {
+            let sync_lbl = if s.loading_contacts || s.loading_calls || s.loading_msgs { "Syncing..." } else { "Sync" }
+            v.button("sync", sync_lbl, .SyncAll, bone.Style {
                 background: t.subtle,
                 color: t.ink,
                 radius: 10.0,

@@ -38,6 +38,31 @@ test "dialer v2 loads real contacts, call log, and organizes SMS into contact-na
     t.reply("dial", 200, "sent")
 }
 
+test "dialer v2 handles unicode/emoji contacts, SMS, and backspace safely" {
+    let escaped = bone.dial_json_escape("Mom ❤️ José \"₹500\"\nNext\\line")
+    assert escaped == "Mom ❤️ José \\\"₹500\\\"\\nNext\\\\line"
+
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.wait(1.0)
+    t.reply("dial", 200, "{\"contacts\":true,\"calls\":true,\"call_log\":true,\"sms_read\":true,\"sms_send\":true}")
+    t.reply("dial", 200, "[{\"id\":1,\"name\":\"Mom ❤️ José\",\"number\":\"+91 98765 43210\u{202C}\",\"favorite\":true}]")
+    t.reply("dial", 200, "[]")
+    t.reply("dial", 200, "[{\"id\":1,\"address\":\"+919876543210\",\"body\":\"Hello ₹500 😊\",\"outgoing\":false,\"date_ms\":2000}]")
+
+    t.tap("page/tab_wrap/tabs/~choice1")
+    assert t.has("page/contacts_scroll/c_1")
+    t.tap("page/contacts_scroll/c_1/acts/call")
+    t.reply("dial", 200, "called")
+
+    // Switch back to Keypad and hit Del on a number ending in a multi-byte UTF-8 char
+    t.tap("page/tab_wrap/tabs/~choice0")
+    t.tap("page/keypad_scroll/display/top/edit/del")
+
+    // Messages tab shows the emoji/rupee SMS grouped under "Mom ❤️ José"
+    t.tap("page/tab_wrap/tabs/~choice2")
+    assert t.text("page/msgs_scroll/th_0/top/who") == "Mom ❤️ José"
+}
+
 test "dialer v2 wander fuzz check" {
     let t = bone.Test.open<State, Msg>(State {}, draw, on)
     t.wander(40)

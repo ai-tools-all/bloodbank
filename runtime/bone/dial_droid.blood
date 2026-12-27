@@ -1,10 +1,17 @@
 /// Real Android Contacts, Call Log, Phone Call, and SMS JNI bridge (`module == "dial"`).
 /// Uses ContentResolver + ContactsContract + CallLog + Telephony.Sms + SmsManager + runtime permissions.
-/// Zero Java files; every OS call is wrapped in `d.attempt(...)` so SecurityExceptions never crash.
+/// ContentProvider queries run on the background worker pool (`AT_DIAL_WORK` -> `AT_DIAL_DONE`) so the
+/// Android UI thread never blocks, and JSON escaping writes raw UTF-8 bytes without mid-codepoint slicing.
 namespace bone
 
-pub const D_DIAL_TOKEN: u64 = 27
+pub const D_DIAL_TOKEN: u64 = 29
 pub const DIAL_PERM_REQ: u32 = 2501
+pub const AT_DIAL_DONE: u32 = 2501
+pub const AT_DIAL_WORK: u32 = 2590
+
+priv const DIAL_OP_CONTACTS: u64 = 1
+priv const DIAL_OP_CALL_LOG: u64 = 2
+priv const DIAL_OP_MESSAGES: u64 = 3
 
 priv const DIAL_RESOLVER: Java = Java { at: 2500, on: c"android/content/Context", name: c"getContentResolver", sig: c"()Landroid/content/ContentResolver;" }
 priv const DIAL_QUERY: Java = Java { at: 2501, on: c"android/content/ContentResolver", name: c"query", sig: c"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;" }
@@ -18,25 +25,35 @@ priv const DIAL_SMS_DEFAULT: Java = Java { at: 2508, on: c"android/telephony/Sms
 priv const DIAL_SMS_SEND: Java = Java { at: 2509, on: c"android/telephony/SmsManager", name: c"sendTextMessage", sig: c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Landroid/app/PendingIntent;Landroid/app/PendingIntent;)V" }
 priv const DIAL_ADD_FLAGS: Java = Java { at: 2510, on: c"android/content/Intent", name: c"addFlags", sig: c"(I)Landroid/content/Intent;" }
 
-priv fn dial_json_escape(s: str) -> str {
-    let out = ""
+@derive(Copy)
+priv struct DialWork {
+    token: u64
+    op: u64
+    ok: u64
+    msg: u64
+}
+
+/// UTF-8 safe JSON string escaper. Operates on raw bytes via `std.bytes.Bytes` so multi-byte
+/// UTF-8 codepoints (emoji, currency symbols, non-Latin scripts) are preserved intact without slicing.
+pub fn dial_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
     for i in 0..s.len() {
         let b = s.byte(i)
         if b == '"' {
-            out.push("\\\"")
+            out.push_str("\\\"")
         } else if b == '\\' {
-            out.push("\\\\")
+            out.push_str("\\\\")
         } else if b == '\n' {
-            out.push("\\n")
+            out.push_str("\\n")
         } else if b == '\r' {
-            out.push("")
+            // strip CR
         } else if b == '\t' {
-            out.push(" ")
-        } else if b >= 32u8 {
-            out.push(s[i..i + 1])
+            out.push_byte(' ')
+        } else if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
         }
     }
-    out
+    out.into_str_lossy()
 }
 
 priv fn dial_bool_str(b: bool) -> str { if b { "true" } else { "false" } }
@@ -70,7 +87,6 @@ priv fn Droid.dial_query_contacts(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
     let fault: u64 = 0
     let cur = d.attempt(cr, DIAL_QUERY, JAVA_OBJECT, [uri, proj, 0, 0, d.words("display_name ASC")], mut fault)
     if fault != 0 || cur == 0 {
-        if fault != 0 { d.let_go(fault) }
         d.end_frame()
         return (false, "query_failed")
     }
@@ -79,10 +95,13 @@ priv fn Droid.dial_query_contacts(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
     let c_num = d.int(cur, DIAL_COL_IDX, [d.words("data1")])
     let c_star = d.int(cur, DIAL_COL_IDX, [d.words("starred")])
 
-    let out = "["
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte('[')
     let wrote: u64 = 0
+    let scanned: u64 = 0
     let seen: Vec<str> = []
-    while wrote < 150 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+    while wrote < 150 && scanned < 1500 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+        scanned += 1
         d.frame()
         let name = if c_name >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_name)])) } else { "" }
         let num = if c_num >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_num)])) } else { "" }
@@ -97,20 +116,20 @@ priv fn Droid.dial_query_contacts(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
             }
             if !dup {
                 seen.push(key)
-                if wrote > 0 { out.push(",") }
+                if wrote > 0 { out.push_byte(',') }
                 wrote += 1
                 let en = dial_json_escape(clean_name)
                 let ep = dial_json_escape(clean_num)
                 let ef = dial_bool_str(star)
-                out.push("{\"id\":$wrote,\"name\":\"$en\",\"number\":\"$ep\",\"favorite\":$ef}")
+                out.push_str("{\"id\":$wrote,\"name\":\"$en\",\"number\":\"$ep\",\"favorite\":$ef}")
             }
         }
         d.end_frame()
     }
     d.run(cur, DIAL_CLOSE, [0])
-    out.push("]")
+    out.push_byte(']')
     d.end_frame()
-    (true, out)
+    (true, out.into_str_lossy())
 }
 
 priv fn Droid.dial_query_call_log(d: Droid) -> (bool, str) needs { Vm, std.Unsafe } {
@@ -135,7 +154,6 @@ priv fn Droid.dial_query_call_log(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
     let fault: u64 = 0
     let cur = d.attempt(cr, DIAL_QUERY, JAVA_OBJECT, [uri, proj, 0, 0, d.words("date DESC")], mut fault)
     if fault != 0 || cur == 0 {
-        if fault != 0 { d.let_go(fault) }
         d.end_frame()
         return (false, "query_failed")
     }
@@ -146,9 +164,12 @@ priv fn Droid.dial_query_call_log(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
     let c_dur = d.int(cur, DIAL_COL_IDX, [d.words("duration")])
     let c_date = d.int(cur, DIAL_COL_IDX, [d.words("date")])
 
-    let out = "["
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('[')
     let wrote: u64 = 0
-    while wrote < 40 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+    let scanned: u64 = 0
+    while wrote < 40 && scanned < 300 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+        scanned += 1
         d.frame()
         let num = if c_num >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_num)])) } else { "" }
         let name = if c_name >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_name)])) } else { "" }
@@ -157,18 +178,18 @@ priv fn Droid.dial_query_call_log(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
         let dt = if c_date >= 0 { d.long(cur, DIAL_GET_LONG, [ji(c_date)]) } else { 0 }
         let clean_num = num.trim()
         if !clean_num.is_empty() {
-            if wrote > 0 { out.push(",") }
+            if wrote > 0 { out.push_byte(',') }
             wrote += 1
             let en = dial_json_escape(name.trim())
             let ep = dial_json_escape(clean_num)
-            out.push("{\"id\":$wrote,\"number\":\"$ep\",\"name\":\"$en\",\"call_type\":$ctype,\"duration_s\":$dur,\"date_ms\":$dt}")
+            out.push_str("{\"id\":$wrote,\"number\":\"$ep\",\"name\":\"$en\",\"call_type\":$ctype,\"duration_s\":$dur,\"date_ms\":$dt}")
         }
         d.end_frame()
     }
     d.run(cur, DIAL_CLOSE, [0])
-    out.push("]")
+    out.push_byte(']')
     d.end_frame()
-    (true, out)
+    (true, out.into_str_lossy())
 }
 
 priv fn Droid.dial_query_messages(d: Droid) -> (bool, str) needs { Vm, std.Unsafe } {
@@ -192,7 +213,6 @@ priv fn Droid.dial_query_messages(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
     let fault: u64 = 0
     let cur = d.attempt(cr, DIAL_QUERY, JAVA_OBJECT, [uri, proj, 0, 0, d.words("date DESC")], mut fault)
     if fault != 0 || cur == 0 {
-        if fault != 0 { d.let_go(fault) }
         d.end_frame()
         return (false, "query_failed")
     }
@@ -202,9 +222,12 @@ priv fn Droid.dial_query_messages(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
     let c_type = d.int(cur, DIAL_COL_IDX, [d.words("type")])
     let c_date = d.int(cur, DIAL_COL_IDX, [d.words("date")])
 
-    let out = "["
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_byte('[')
     let wrote: u64 = 0
-    while wrote < 120 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+    let scanned: u64 = 0
+    while wrote < 120 && scanned < 600 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+        scanned += 1
         d.frame()
         let addr = if c_addr >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_addr)])) } else { "" }
         let body = if c_body >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_body)])) } else { "" }
@@ -212,19 +235,63 @@ priv fn Droid.dial_query_messages(d: Droid) -> (bool, str) needs { Vm, std.Unsaf
         let dt = if c_date >= 0 { d.long(cur, DIAL_GET_LONG, [ji(c_date)]) } else { 0 }
         let clean_addr = addr.trim()
         if !clean_addr.is_empty() {
-            if wrote > 0 { out.push(",") }
+            if wrote > 0 { out.push_byte(',') }
             wrote += 1
             let ea = dial_json_escape(clean_addr)
             let eb = dial_json_escape(body)
             let is_out = dial_bool_str(mtype == 2)
-            out.push("{\"id\":$wrote,\"address\":\"$ea\",\"body\":\"$eb\",\"outgoing\":$is_out,\"date_ms\":$dt}")
+            out.push_str("{\"id\":$wrote,\"address\":\"$ea\",\"body\":\"$eb\",\"outgoing\":$is_out,\"date_ms\":$dt}")
         }
         d.end_frame()
     }
     d.run(cur, DIAL_CLOSE, [0])
-    out.push("]")
+    out.push_byte(']')
     d.end_frame()
-    (true, out)
+    (true, out.into_str_lossy())
+}
+
+priv fn Droid.dial_dispatch_worker(d: Droid, token: u32, op: u64) needs { Vm, std.Unsafe } {
+    let at = Vm.room(4, 8)
+    let job = DialWork { token: token.to_u64(), op, ok: 0, msg: 0 }
+    std.ffi.MutPtr.from_raw<DialWork>(at).write(job)
+    d.net_do(AT_DIAL_WORK, at)
+}
+
+/// Runs on the background worker thread pool (`AT_DIAL_WORK`).
+pub fn Droid.dial_work(d: Droid, kind: u32, at: u64) needs { Vm, std.Unsafe } {
+    if kind != AT_DIAL_WORK { return }
+    d.frame()
+    let j = std.ffi.MutPtr.from_raw<DialWork>(at).read()
+    let (ok, res) = if j.op == DIAL_OP_CONTACTS {
+        d.dial_query_contacts()
+    } else if j.op == DIAL_OP_CALL_LOG {
+        d.dial_query_call_log()
+    } else if j.op == DIAL_OP_MESSAGES {
+        d.dial_query_messages()
+    } else {
+        (false, "unknown_op")
+    }
+    j.ok = if ok { 1 } else { 0 }
+    j.msg = d.hold(d.words(res))
+    std.ffi.MutPtr.from_raw<DialWork>(at).write(j)
+    d.later(AT_DIAL_DONE, at, 0)
+    d.end_frame()
+}
+
+/// Runs on the Android main thread when a background query finishes (`AT_DIAL_DONE`).
+pub fn DroidHost.dial_event<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire, what: u32, about: u64) -> bool needs { Vm, std.Unsafe } {
+    if what != AT_DIAL_DONE { return false }
+    let d = h.d
+    let j = std.ffi.MutPtr.from_raw<DialWork>(about).read()
+    Vm.give_back(about)
+    let msg = d.str(j.msg)
+    d.let_go(j.msg)
+    if j.token != 0 {
+        let ok = j.ok != 0
+        say_reply(mut w, j.token.to_u32(), ok, if ok { 200 } else { 0 }, msg)
+        return true
+    }
+    false
 }
 
 /// Dispatch `v.call(..., "dial", method, args)` on the Android main thread.
@@ -263,20 +330,29 @@ pub fn DroidHost.dial_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method:
     }
 
     if method == "load_contacts" {
-        let (ok, res) = d.dial_query_contacts()
-        if token != 0 { reply_later(mut h.replies, token, ok, res) }
+        if !d.may("android.permission.READ_CONTACTS") {
+            if token != 0 { reply_later(mut h.replies, token, false, "permission_denied") }
+            return .Later
+        }
+        d.dial_dispatch_worker(token, DIAL_OP_CONTACTS)
         return .Later
     }
 
     if method == "load_call_log" {
-        let (ok, res) = d.dial_query_call_log()
-        if token != 0 { reply_later(mut h.replies, token, ok, res) }
+        if !d.may("android.permission.READ_CALL_LOG") {
+            if token != 0 { reply_later(mut h.replies, token, false, "permission_denied") }
+            return .Later
+        }
+        d.dial_dispatch_worker(token, DIAL_OP_CALL_LOG)
         return .Later
     }
 
     if method == "load_messages" {
-        let (ok, res) = d.dial_query_messages()
-        if token != 0 { reply_later(mut h.replies, token, ok, res) }
+        if !d.may("android.permission.READ_SMS") {
+            if token != 0 { reply_later(mut h.replies, token, false, "permission_denied") }
+            return .Later
+        }
+        d.dial_dispatch_worker(token, DIAL_OP_MESSAGES)
         return .Later
     }
 
@@ -294,7 +370,6 @@ pub fn DroidHost.dial_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method:
         let fault: u64 = 0
         let _ = d.attempt(me, GO, JAVA_NOTHING, [go], mut fault)
         if fault != 0 {
-            d.let_go(fault)
             if token != 0 { reply_later(mut h.replies, token, false, "call_failed") }
         } else {
             let mode = if direct { "called" } else { "dialed" }
@@ -317,7 +392,6 @@ pub fn DroidHost.dial_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method:
         let fault: u64 = 0
         let _ = d.attempt(me, GO, JAVA_NOTHING, [go], mut fault)
         if fault != 0 {
-            d.let_go(fault)
             if token != 0 { reply_later(mut h.replies, token, false, "insert_failed") }
         } else {
             if token != 0 { reply_later(mut h.replies, token, true, "opened") }
@@ -341,7 +415,6 @@ pub fn DroidHost.dial_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method:
                     if token != 0 { reply_later(mut h.replies, token, true, "sent") }
                     return .Later
                 }
-                d.let_go(fault)
             }
         }
         // Fallback: open system SMS composer pre-filled with recipient & body
@@ -351,7 +424,6 @@ pub fn DroidHost.dial_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method:
         let fault: u64 = 0
         let _ = d.attempt(me, GO, JAVA_NOTHING, [go], mut fault)
         if fault != 0 {
-            d.let_go(fault)
             if token != 0 { reply_later(mut h.replies, token, false, "sms_failed") }
         } else {
             if token != 0 { reply_later(mut h.replies, token, true, "composer") }
