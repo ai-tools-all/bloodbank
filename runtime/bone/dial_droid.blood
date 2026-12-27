@@ -1,0 +1,373 @@
+/// Real Android Contacts, Call Log, Phone Call, and SMS JNI bridge (`module == "dial"`).
+/// Uses ContentResolver + ContactsContract + CallLog + Telephony.Sms + SmsManager + runtime permissions.
+/// Zero Java files; every OS call is wrapped in `d.attempt(...)` so SecurityExceptions never crash.
+namespace bone
+
+pub const D_DIAL_TOKEN: u64 = 27
+pub const DIAL_PERM_REQ: u32 = 2501
+
+priv const DIAL_RESOLVER: Java = Java { at: 2500, on: c"android/content/Context", name: c"getContentResolver", sig: c"()Landroid/content/ContentResolver;" }
+priv const DIAL_QUERY: Java = Java { at: 2501, on: c"android/content/ContentResolver", name: c"query", sig: c"(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;" }
+priv const DIAL_MOVE_NEXT: Java = Java { at: 2502, on: c"android/database/Cursor", name: c"moveToNext", sig: c"()Z" }
+priv const DIAL_COL_IDX: Java = Java { at: 2503, on: c"android/database/Cursor", name: c"getColumnIndex", sig: c"(Ljava/lang/String;)I" }
+priv const DIAL_GET_STR: Java = Java { at: 2504, on: c"android/database/Cursor", name: c"getString", sig: c"(I)Ljava/lang/String;" }
+priv const DIAL_GET_INT: Java = Java { at: 2505, on: c"android/database/Cursor", name: c"getInt", sig: c"(I)I" }
+priv const DIAL_GET_LONG: Java = Java { at: 2506, on: c"android/database/Cursor", name: c"getLong", sig: c"(I)J" }
+priv const DIAL_CLOSE: Java = Java { at: 2507, on: c"android/database/Cursor", name: c"close", sig: c"()V" }
+priv const DIAL_SMS_DEFAULT: Java = Java { at: 2508, on: c"android/telephony/SmsManager", name: c"getDefault", sig: c"()Landroid/telephony/SmsManager;" }
+priv const DIAL_SMS_SEND: Java = Java { at: 2509, on: c"android/telephony/SmsManager", name: c"sendTextMessage", sig: c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Landroid/app/PendingIntent;Landroid/app/PendingIntent;)V" }
+priv const DIAL_ADD_FLAGS: Java = Java { at: 2510, on: c"android/content/Intent", name: c"addFlags", sig: c"(I)Landroid/content/Intent;" }
+
+priv fn dial_json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("")
+        } else if b == '\t' {
+            out.push(" ")
+        } else if b >= 32u8 {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn dial_bool_str(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn Droid.dial_status_json(d: Droid) -> str needs { Vm, std.Unsafe } {
+    let c = dial_bool_str(d.may("android.permission.READ_CONTACTS"))
+    let p = dial_bool_str(d.may("android.permission.CALL_PHONE"))
+    let l = dial_bool_str(d.may("android.permission.READ_CALL_LOG"))
+    let sr = dial_bool_str(d.may("android.permission.READ_SMS"))
+    let ss = dial_bool_str(d.may("android.permission.SEND_SMS"))
+    "{\"contacts\":$c,\"calls\":$p,\"call_log\":$l,\"sms_read\":$sr,\"sms_send\":$ss}"
+}
+
+priv fn Droid.dial_query_contacts(d: Droid) -> (bool, str) needs { Vm, std.Unsafe } {
+    if !d.may("android.permission.READ_CONTACTS") {
+        return (false, "permission_denied")
+    }
+    d.frame()
+    let me = d.get(D_ACTIVITY)
+    let cr = d.obj(me, DIAL_RESOLVER, [0])
+    if cr == 0 {
+        d.end_frame()
+        return (false, "no_resolver")
+    }
+    let uri = d.still(URI, [d.words("content://com.android.contacts/data/phones")])
+    let proj = d.list(c"java/lang/String", [
+        d.words("display_name"),
+        d.words("data1"),
+        d.words("starred"),
+    ])
+    let fault: u64 = 0
+    let cur = d.attempt(cr, DIAL_QUERY, JAVA_OBJECT, [uri, proj, 0, 0, d.words("display_name ASC")], mut fault)
+    if fault != 0 || cur == 0 {
+        if fault != 0 { d.let_go(fault) }
+        d.end_frame()
+        return (false, "query_failed")
+    }
+
+    let c_name = d.int(cur, DIAL_COL_IDX, [d.words("display_name")])
+    let c_num = d.int(cur, DIAL_COL_IDX, [d.words("data1")])
+    let c_star = d.int(cur, DIAL_COL_IDX, [d.words("starred")])
+
+    let out = "["
+    let wrote: u64 = 0
+    let seen: Vec<str> = []
+    while wrote < 150 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+        d.frame()
+        let name = if c_name >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_name)])) } else { "" }
+        let num = if c_num >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_num)])) } else { "" }
+        let star = if c_star >= 0 { d.int(cur, DIAL_GET_INT, [ji(c_star)]) != 0 } else { false }
+        let clean_num = num.trim()
+        let clean_name = if name.trim().is_empty() { clean_num.clone() } else { name.trim() }
+        if !clean_num.is_empty() {
+            let key = "$clean_name|$clean_num"
+            let dup = false
+            for i in 0..seen.len() {
+                if seen[i] == key { dup = true }
+            }
+            if !dup {
+                seen.push(key)
+                if wrote > 0 { out.push(",") }
+                wrote += 1
+                let en = dial_json_escape(clean_name)
+                let ep = dial_json_escape(clean_num)
+                let ef = dial_bool_str(star)
+                out.push("{\"id\":$wrote,\"name\":\"$en\",\"number\":\"$ep\",\"favorite\":$ef}")
+            }
+        }
+        d.end_frame()
+    }
+    d.run(cur, DIAL_CLOSE, [0])
+    out.push("]")
+    d.end_frame()
+    (true, out)
+}
+
+priv fn Droid.dial_query_call_log(d: Droid) -> (bool, str) needs { Vm, std.Unsafe } {
+    if !d.may("android.permission.READ_CALL_LOG") {
+        return (false, "permission_denied")
+    }
+    d.frame()
+    let me = d.get(D_ACTIVITY)
+    let cr = d.obj(me, DIAL_RESOLVER, [0])
+    if cr == 0 {
+        d.end_frame()
+        return (false, "no_resolver")
+    }
+    let uri = d.still(URI, [d.words("content://call_log/calls")])
+    let proj = d.list(c"java/lang/String", [
+        d.words("number"),
+        d.words("name"),
+        d.words("type"),
+        d.words("duration"),
+        d.words("date"),
+    ])
+    let fault: u64 = 0
+    let cur = d.attempt(cr, DIAL_QUERY, JAVA_OBJECT, [uri, proj, 0, 0, d.words("date DESC")], mut fault)
+    if fault != 0 || cur == 0 {
+        if fault != 0 { d.let_go(fault) }
+        d.end_frame()
+        return (false, "query_failed")
+    }
+
+    let c_num = d.int(cur, DIAL_COL_IDX, [d.words("number")])
+    let c_name = d.int(cur, DIAL_COL_IDX, [d.words("name")])
+    let c_type = d.int(cur, DIAL_COL_IDX, [d.words("type")])
+    let c_dur = d.int(cur, DIAL_COL_IDX, [d.words("duration")])
+    let c_date = d.int(cur, DIAL_COL_IDX, [d.words("date")])
+
+    let out = "["
+    let wrote: u64 = 0
+    while wrote < 40 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+        d.frame()
+        let num = if c_num >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_num)])) } else { "" }
+        let name = if c_name >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_name)])) } else { "" }
+        let ctype = if c_type >= 0 { d.int(cur, DIAL_GET_INT, [ji(c_type)]) } else { 0 }
+        let dur = if c_dur >= 0 { d.long(cur, DIAL_GET_LONG, [ji(c_dur)]) } else { 0 }
+        let dt = if c_date >= 0 { d.long(cur, DIAL_GET_LONG, [ji(c_date)]) } else { 0 }
+        let clean_num = num.trim()
+        if !clean_num.is_empty() {
+            if wrote > 0 { out.push(",") }
+            wrote += 1
+            let en = dial_json_escape(name.trim())
+            let ep = dial_json_escape(clean_num)
+            out.push("{\"id\":$wrote,\"number\":\"$ep\",\"name\":\"$en\",\"call_type\":$ctype,\"duration_s\":$dur,\"date_ms\":$dt}")
+        }
+        d.end_frame()
+    }
+    d.run(cur, DIAL_CLOSE, [0])
+    out.push("]")
+    d.end_frame()
+    (true, out)
+}
+
+priv fn Droid.dial_query_messages(d: Droid) -> (bool, str) needs { Vm, std.Unsafe } {
+    if !d.may("android.permission.READ_SMS") {
+        return (false, "permission_denied")
+    }
+    d.frame()
+    let me = d.get(D_ACTIVITY)
+    let cr = d.obj(me, DIAL_RESOLVER, [0])
+    if cr == 0 {
+        d.end_frame()
+        return (false, "no_resolver")
+    }
+    let uri = d.still(URI, [d.words("content://sms")])
+    let proj = d.list(c"java/lang/String", [
+        d.words("address"),
+        d.words("body"),
+        d.words("type"),
+        d.words("date"),
+    ])
+    let fault: u64 = 0
+    let cur = d.attempt(cr, DIAL_QUERY, JAVA_OBJECT, [uri, proj, 0, 0, d.words("date DESC")], mut fault)
+    if fault != 0 || cur == 0 {
+        if fault != 0 { d.let_go(fault) }
+        d.end_frame()
+        return (false, "query_failed")
+    }
+
+    let c_addr = d.int(cur, DIAL_COL_IDX, [d.words("address")])
+    let c_body = d.int(cur, DIAL_COL_IDX, [d.words("body")])
+    let c_type = d.int(cur, DIAL_COL_IDX, [d.words("type")])
+    let c_date = d.int(cur, DIAL_COL_IDX, [d.words("date")])
+
+    let out = "["
+    let wrote: u64 = 0
+    while wrote < 120 && d.yes(cur, DIAL_MOVE_NEXT, [0]) {
+        d.frame()
+        let addr = if c_addr >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_addr)])) } else { "" }
+        let body = if c_body >= 0 { d.str(d.obj(cur, DIAL_GET_STR, [ji(c_body)])) } else { "" }
+        let mtype = if c_type >= 0 { d.int(cur, DIAL_GET_INT, [ji(c_type)]) } else { 1 }
+        let dt = if c_date >= 0 { d.long(cur, DIAL_GET_LONG, [ji(c_date)]) } else { 0 }
+        let clean_addr = addr.trim()
+        if !clean_addr.is_empty() {
+            if wrote > 0 { out.push(",") }
+            wrote += 1
+            let ea = dial_json_escape(clean_addr)
+            let eb = dial_json_escape(body)
+            let is_out = dial_bool_str(mtype == 2)
+            out.push("{\"id\":$wrote,\"address\":\"$ea\",\"body\":\"$eb\",\"outgoing\":$is_out,\"date_ms\":$dt}")
+        }
+        d.end_frame()
+    }
+    d.run(cur, DIAL_CLOSE, [0])
+    out.push("]")
+    d.end_frame()
+    (true, out)
+}
+
+/// Dispatch `v.call(..., "dial", method, args)` on the Android main thread.
+pub fn DroidHost.dial_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, method: str, args: str) -> Did needs { Vm, std.Unsafe } {
+    let d = h.d
+    let texts = list_words(args)
+    let me = d.get(D_ACTIVITY)
+
+    if method == "status" {
+        if token != 0 { reply_later(mut h.replies, token, true, d.dial_status_json()) }
+        return .Later
+    }
+
+    if method == "request_perms" {
+        let missing: Vec<u64> = []
+        let perms = [
+            "android.permission.READ_CONTACTS",
+            "android.permission.CALL_PHONE",
+            "android.permission.READ_CALL_LOG",
+            "android.permission.READ_SMS",
+            "android.permission.SEND_SMS",
+        ]
+        for i in 0..perms.len() {
+            if !d.may(perms[i]) {
+                missing.push(d.words(perms[i]))
+            }
+        }
+        if missing.is_empty() {
+            if token != 0 { reply_later(mut h.replies, token, true, d.dial_status_json()) }
+            return .Later
+        }
+        d.set(D_DIAL_TOKEN, token.to_u64())
+        let arr = d.list(c"java/lang/String", missing.view_of())
+        d.run(me, ASK_PERSON, [arr, ji(DIAL_PERM_REQ.to_i32())])
+        return .Later
+    }
+
+    if method == "load_contacts" {
+        let (ok, res) = d.dial_query_contacts()
+        if token != 0 { reply_later(mut h.replies, token, ok, res) }
+        return .Later
+    }
+
+    if method == "load_call_log" {
+        let (ok, res) = d.dial_query_call_log()
+        if token != 0 { reply_later(mut h.replies, token, ok, res) }
+        return .Later
+    }
+
+    if method == "load_messages" {
+        let (ok, res) = d.dial_query_messages()
+        if token != 0 { reply_later(mut h.replies, token, ok, res) }
+        return .Later
+    }
+
+    if method == "call" {
+        if texts.is_empty() || texts[0].trim().is_empty() {
+            if token != 0 { reply_later(mut h.replies, token, false, "empty_number") }
+            return .Later
+        }
+        let num = texts[0].trim()
+        let direct = d.may("android.permission.CALL_PHONE")
+        let action = if direct { "android.intent.action.CALL" } else { "android.intent.action.DIAL" }
+        let go = d.make(NEW_INTENT, [d.words(action)])
+        let _ = d.obj(go, INTENT_DATA, [d.still(URI, [d.words("tel:$num")])])
+        let _ = d.obj(go, DIAL_ADD_FLAGS, [ji(0x1000_0000)])
+        let fault: u64 = 0
+        let _ = d.attempt(me, GO, JAVA_NOTHING, [go], mut fault)
+        if fault != 0 {
+            d.let_go(fault)
+            if token != 0 { reply_later(mut h.replies, token, false, "call_failed") }
+        } else {
+            let mode = if direct { "called" } else { "dialed" }
+            if token != 0 { reply_later(mut h.replies, token, true, mode) }
+        }
+        return .Later
+    }
+
+    if method == "add_contact" {
+        let name = if texts.len() >= 1 { texts[0].trim() } else { "" }
+        let phone = if texts.len() >= 2 { texts[1].trim() } else { "" }
+        let go = d.make(NEW_INTENT, [d.words("android.intent.action.INSERT")])
+        let _ = d.obj(go, INTENT_TYPE, [d.words("vnd.android.cursor.dir/contact")])
+        if !name.is_empty() {
+            let _ = d.obj(go, INTENT_EXTRA, [d.words("name"), d.words(name)])
+        }
+        if !phone.is_empty() {
+            let _ = d.obj(go, INTENT_EXTRA, [d.words("phone"), d.words(phone)])
+        }
+        let fault: u64 = 0
+        let _ = d.attempt(me, GO, JAVA_NOTHING, [go], mut fault)
+        if fault != 0 {
+            d.let_go(fault)
+            if token != 0 { reply_later(mut h.replies, token, false, "insert_failed") }
+        } else {
+            if token != 0 { reply_later(mut h.replies, token, true, "opened") }
+        }
+        return .Later
+    }
+
+    if method == "send_sms" {
+        if texts.len() < 2 || texts[0].trim().is_empty() || texts[1].trim().is_empty() {
+            if token != 0 { reply_later(mut h.replies, token, false, "invalid_args") }
+            return .Later
+        }
+        let addr = texts[0].trim()
+        let body = texts[1].trim()
+        if d.may("android.permission.SEND_SMS") {
+            let mgr = d.still(DIAL_SMS_DEFAULT, [0])
+            if mgr != 0 {
+                let fault: u64 = 0
+                let _ = d.attempt(mgr, DIAL_SMS_SEND, JAVA_NOTHING, [d.words(addr), 0, d.words(body), 0, 0], mut fault)
+                if fault == 0 {
+                    if token != 0 { reply_later(mut h.replies, token, true, "sent") }
+                    return .Later
+                }
+                d.let_go(fault)
+            }
+        }
+        // Fallback: open system SMS composer pre-filled with recipient & body
+        let go = d.make(NEW_INTENT, [d.words("android.intent.action.SENDTO")])
+        let _ = d.obj(go, INTENT_DATA, [d.still(URI, [d.words("smsto:$addr")])])
+        let _ = d.obj(go, INTENT_EXTRA, [d.words("sms_body"), d.words(body)])
+        let fault: u64 = 0
+        let _ = d.attempt(me, GO, JAVA_NOTHING, [go], mut fault)
+        if fault != 0 {
+            d.let_go(fault)
+            if token != 0 { reply_later(mut h.replies, token, false, "sms_failed") }
+        } else {
+            if token != 0 { reply_later(mut h.replies, token, true, "composer") }
+        }
+        return .Later
+    }
+
+    .Unknown
+}
+
+/// Called from `more_event` on `AT_ANSWERED` when Android returns the permission dialog result.
+pub fn DroidHost.dial_perm_result<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire) needs { Vm, std.Unsafe } {
+    let d = h.d
+    let tok = d.get(D_DIAL_TOKEN)
+    d.set(D_DIAL_TOKEN, 0)
+    if tok != 0 {
+        say_reply(mut w, tok.to_u32(), true, 200, d.dial_status_json())
+    }
+}

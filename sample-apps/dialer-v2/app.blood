@@ -1,662 +1,833 @@
 namespace app
 
-pub struct Sound {}
-
-pub fn Sound.new() -> Sound { Sound {} }
-
-pub fn Sound.step(mut s: Sound, knobs: [f32; 64]) -> (f32, f32) {
-    let _ = s
-    let _ = knobs
-    (0.0, 0.0)
+@derive(std.Json, Eq)
+pub struct PermStatus {
+    pub contacts: bool = false
+    pub calls: bool = false
+    pub call_log: bool = false
+    pub sms_read: bool = false
+    pub sms_send: bool = false
 }
 
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct Contact {
-    pub id: u64
-    pub name: str
-    pub phone: str
+    pub id: u64 = 0
+    pub name: str = ""
+    pub number: str = ""
     pub favorite: bool = false
 }
 
-@derive(Eq)
-pub struct CallEntry {
-    pub id: u64
-    pub name: str
-    pub number: str
-    pub seconds: u64
-    pub active: bool = false
+@derive(std.Json, Eq)
+pub struct CallRecord {
+    pub id: u64 = 0
+    pub number: str = ""
+    pub name: str = ""
+    pub call_type: i32 = 0
+    pub duration_s: i64 = 0
+    pub date_ms: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SmsItem {
+    pub id: u64 = 0
+    pub address: str = ""
+    pub body: str = ""
+    pub outgoing: bool = false
+    pub date_ms: i64 = 0
 }
 
 @derive(Eq)
-pub struct ChatMessage {
-    pub id: u64
-    pub contact_id: u64
-    pub body: str
-    pub outgoing: bool
+pub struct ThreadSummary {
+    pub address: str
+    pub title: str
+    pub preview: str
+    pub count: u64
+    pub last_outgoing: bool
 }
 
-priv fn seed_contacts() -> Vec<Contact> {
-    [
-        Contact { id: 1, name: "Ada Lovelace", phone: "+1-555-0101", favorite: true }
-        Contact { id: 2, name: "Grace Hopper", phone: "+1-555-0102", favorite: true }
-        Contact { id: 3, name: "Ken Thompson", phone: "+1-555-0103", favorite: false }
-    ]
-}
-
-priv fn seed_messages() -> Vec<ChatMessage> {
-    [
-        ChatMessage { id: 1, contact_id: 1, body: "Hey! Ready to test Blood Dialer?", outgoing: false }
-        ChatMessage { id: 2, contact_id: 1, body: "All set — running natively on Blood.", outgoing: true }
-    ]
+@derive(Eq)
+pub struct PendingAction {
+    pub seq: u64
+    pub method: str
+    pub args: str
+    pub label: str
 }
 
 pub struct State {
     pub tab: u64 = 0
     pub dialed: str = ""
-    pub in_call: bool = false
-    pub call_name: str = ""
-    pub call_number: str = ""
-    pub call_seconds: u64 = 0
-    pub recent_calls: Vec<CallEntry> = []
-    pub next_call_id: u64 = 1
-    pub contacts: Vec<Contact> = seed_contacts()
-    pub next_contact_id: u64 = 4
-    pub favorites_only: bool = false
-    pub new_name: str = ""
-    pub new_phone: str = ""
-    pub active_contact_id: u64 = 1
-    pub messages: Vec<ChatMessage> = seed_messages()
-    pub next_msg_id: u64 = 3
-    pub msg_draft: str = ""
+    pub perms: PermStatus = PermStatus {}
+    pub perms_checked: bool = false
+    pub contacts: Vec<Contact> = []
+    pub calls: Vec<CallRecord> = []
+    pub messages: Vec<SmsItem> = []
+    pub contact_search: str = ""
+    pub contacts_filter: u64 = 0
+    pub show_add_contact: bool = false
+    pub new_contact_name: str = ""
+    pub new_contact_phone: str = ""
+    pub msg_search: str = ""
+    pub active_thread: str = ""
+    pub new_sms_to: str = ""
+    pub draft_msg: str = ""
+    pub status_msg: str = ""
+    pub status_err: bool = false
+    pub perm_seq: u64 = 0
+    pub requesting_perms: bool = false
+    pub sync_seq: u64 = 0
+    pub loading_contacts: bool = false
+    pub loading_calls: bool = false
+    pub loading_msgs: bool = false
+    pub action_seq: u64 = 0
+    pub pending_action: Option<PendingAction> = .None
 }
 
 @derive(Eq)
 pub enum Msg {
+    Bootstrap
+    RequestPerms
+    SyncAll
+    PermsReply(bool, str)
+    ContactsReply(bool, str)
+    CallsReply(bool, str)
+    MsgsReply(bool, str)
+    ActionReply(bool, str)
     SelectTab(u64)
     PressDigit(str)
     Backspace
-    ClearDial
-    StartCall
-    SystemDial
-    CallTick
-    HangUp
-    Redial(u64)
-    EditNewName(str)
-    EditNewPhone(str)
-    AddContact
-    ToggleFavorite(u64)
+    ClearNumber
+    PlaceCall(str)
+    SetContactSearch(str)
     SetContactsFilter(u64)
-    CallContact(u64)
-    MessageContact(u64)
-    DeleteContact(u64)
-    SelectThread(u64)
-    EditDraft(str)
+    ToggleAddContact
+    SetNewContactName(str)
+    SetNewContactPhone(str)
+    SaveNewContact
+    SetMsgSearch(str)
+    OpenThread(str)
+    CloseThread
+    SetNewSmsTo(str)
+    StartNewThread
+    SetDraftMsg(str)
     SendMessage
     SendQuickReply(str)
+    MessageContact(str)
 }
 
-@derive(Copy)
-priv struct Palette {
-    bg: bone.Color
-    card: bone.Color
-    subtle: bone.Color
-    border: bone.Color
-    ink: bone.Color
-    muted: bone.Color
-    accent: bone.Color
-    call_green: bone.Color
-    star_gold: bone.Color
-    seg_bg: bone.Color
-    seg_mark: bone.Color
-}
-
-priv fn palette(dark: bool) -> Palette {
-    let accent = bone.rgb(0xDC1F3A)
-    let call_green = bone.rgb(0x16A34A)
-    let star_gold = bone.rgb(0xF59E0B)
-    if dark {
-        Palette {
-            bg: bone.rgb(0x09090B)
-            card: bone.rgb(0x18181B)
-            subtle: bone.rgb(0x27272A)
-            border: bone.rgb(0x2E2E34)
-            ink: bone.rgb(0xFAFAFA)
-            muted: bone.rgb(0xA1A1AA)
-            accent
-            call_green
-            star_gold
-            seg_bg: bone.rgb(0x18181B)
-            seg_mark: bone.rgb(0x27272A)
+/// Normalize phone digits for loose matching across country codes / formatting.
+pub fn phone_digits(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            out.push(raw[i..i + 1])
         }
+    }
+    if out.len() > 10 {
+        out[out.len() - 10..out.len()].clone()
     } else {
-        Palette {
-            bg: bone.rgb(0xF4F4F5)
-            card: bone.rgb(0xFFFFFF)
-            subtle: bone.rgb(0xE4E4E7)
-            border: bone.rgb(0xD4D4D8)
-            ink: bone.rgb(0x09090B)
-            muted: bone.rgb(0x52525B)
-            accent
-            call_green
-            star_gold
-            seg_bg: bone.rgb(0xE4E4E7)
-            seg_mark: bone.rgb(0xFFFFFF)
+        out
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
         }
     }
+    out.into_str_lossy()
 }
 
-priv fn pop_char(text: str) -> str {
-    if text.len() == 0 { return "" }
-    let end = text.len() - 1
-    while end > 0 && (text.byte(end) & 0xC0) == 0x80 { end -= 1 }
-    text[0..end].clone()
-}
-
-priv fn format_duration(secs: u64) -> str {
-    let mins = secs / 60
-    let rem = secs % 60
-    let mm = if mins < 10 { "0$mins" } else { "$mins" }
-    let ss = if rem < 10 { "0$rem" } else { "$rem" }
-    "$mm:$ss"
-}
-
-priv fn find_contact_by_id(contacts: Vec<Contact>, id: u64) -> Option<u64> {
-    for i in 0..contacts.len() {
-        if contacts[i].id == id { return .Some(i) }
+pub fn resolve_contact_name(contacts: Vec<Contact>, number: str) -> str {
+    let target = phone_digits(number)
+    if target.is_empty() {
+        return number.clone()
     }
-    .None
-}
-
-priv fn lookup_name_by_number(contacts: Vec<Contact>, number: str) -> str {
-    let clean = number.trim()
     for i in 0..contacts.len() {
-        if contacts[i].phone == clean { return contacts[i].name.clone() }
-    }
-    "Unknown"
-}
-
-priv fn initials_of(name: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let take_next = true
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        if c == ' ' {
-            take_next = true
-        } else if take_next && c < 128 {
-            out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
-            take_next = false
-            if out.len() >= 2 { break }
+        let cd = phone_digits(contacts[i].number)
+        if !cd.is_empty() && cd == target {
+            return contacts[i].name.clone()
         }
     }
-    if out.len() == 0 { "?" } else { out.into_str_lossy() }
+    number.clone()
 }
 
-priv fn begin_call(mut s: State, number: str, name: str, mut cmds: bone.Cmds<Msg>) {
-    let clean = number.trim()
-    if clean.len() == 0 { return }
-    for i in 0..s.recent_calls.len() {
-        if s.recent_calls[i].active { s.recent_calls[i].active = false }
+/// Group raw SMS messages (ordered newest-first) into organized conversation threads.
+pub fn build_threads(messages: Vec<SmsItem>, contacts: Vec<Contact>, query: str) -> Vec<ThreadSummary> {
+    let q = ascii_lower(query.trim())
+    let threads: Vec<ThreadSummary> = []
+    let keys: Vec<str> = []
+
+    for i in 0..messages.len() {
+        let m = messages[i]
+        let norm = phone_digits(m.address)
+        let key = if norm.is_empty() { ascii_lower(m.address) } else { norm }
+        let found_idx: Option<u64> = .None
+        for j in 0..keys.len() {
+            if keys[j] == key {
+                found_idx = .Some(j)
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                threads[idx].count += 1
+            }
+            .None => {
+                let title = resolve_contact_name(contacts, m.address)
+                keys.push(key)
+                threads.push(ThreadSummary {
+                    address: m.address.clone(),
+                    title,
+                    preview: m.body.clone(),
+                    count: 1,
+                    last_outgoing: m.outgoing,
+                })
+            }
+        }
     }
-    let resolved = if name.len() > 0 { name.clone() } else { lookup_name_by_number(s.contacts, clean) }
-    s.in_call = true
-    s.call_number = clean.clone()
-    s.call_name = resolved.clone()
-    s.call_seconds = 0
-    s.dialed = clean.clone()
-    let id = s.next_call_id
-    s.next_call_id += 1
-    s.recent_calls.push(CallEntry {
-        id
-        name: move resolved
-        number: clean.clone()
-        seconds: 0
-        active: true
-    })
-    cmds.haptic(.Success)
-}
 
-priv fn finish_call(mut s: State, mut cmds: bone.Cmds<Msg>) {
-    if !s.in_call { return }
-    if !s.recent_calls.is_empty() {
-        let last = s.recent_calls.len() - 1
-        s.recent_calls[last].seconds = s.call_seconds
-        s.recent_calls[last].active = false
+    if q.is_empty() {
+        return threads
     }
-    s.in_call = false
-    s.call_seconds = 0
-    cmds.haptic(.Medium)
+    let filtered: Vec<ThreadSummary> = []
+    for i in 0..threads.len() {
+        let th = threads[i]
+        let hay = ascii_lower("${th.title} ${th.address} ${th.preview}")
+        if hay.contains(q) {
+            filtered.push(th.clone())
+        }
+    }
+    filtered
 }
 
-priv fn append_outgoing_message(mut s: State, text: str, mut cmds: bone.Cmds<Msg>) {
-    let body = text.trim()
-    if body.len() == 0 || s.active_contact_id == 0 { return }
-    if find_contact_by_id(s.contacts, s.active_contact_id) is .None { return }
-    let id = s.next_msg_id
-    s.next_msg_id += 1
-    s.messages.push(ChatMessage {
-        id
-        contact_id: s.active_contact_id
-        body: body.clone()
-        outgoing: true
-    })
-    cmds.haptic(.Light)
+priv fn same_address(a: str, b: str) -> bool {
+    let da = phone_digits(a)
+    let db = phone_digits(b)
+    if !da.is_empty() && !db.is_empty() {
+        return da == db
+    }
+    ascii_lower(a.trim()) == ascii_lower(b.trim())
+}
+
+priv fn call_type_label(t: i32) -> str {
+    if t == 1 { return "Incoming" }
+    if t == 2 { return "Outgoing" }
+    if t == 3 { return "Missed" }
+    if t == 5 { return "Rejected" }
+    "Call"
+}
+
+priv fn format_duration(secs: i64) -> str {
+    if secs <= 0 { return "0s" }
+    let m = secs / 60
+    let s = secs % 60
+    if m > 0 { "${m}m ${s}s" } else { "${s}s" }
+}
+
+priv fn all_perms_granted(p: PermStatus) -> bool {
+    p.contacts && p.calls && p.call_log && p.sms_read && p.sms_send
+}
+
+priv fn start_sync(mut s: State) {
+    s.sync_seq += 1
+    s.loading_contacts = true
+    s.loading_calls = true
+    s.loading_msgs = true
 }
 
 pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
     match move msg {
+        .Bootstrap => {
+            s.perm_seq += 1
+            s.requesting_perms = true
+            start_sync(mut s)
+        }
+        .RequestPerms => {
+            s.perm_seq += 1
+            s.requesting_perms = true
+            s.status_msg = "Requesting Android permissions..."
+            s.status_err = false
+            cmds.haptic(.Light)
+        }
+        .SyncAll => {
+            start_sync(mut s)
+            s.status_msg = "Syncing contacts, calls & messages..."
+            s.status_err = false
+            cmds.haptic(.Light)
+        }
+        .PermsReply(ok, body) => {
+            s.requesting_perms = false
+            s.perms_checked = true
+            if ok {
+                let parsed = std.json.decode<PermStatus>(body) catch {
+                    std.json.Bad { .. } => PermStatus {}
+                }
+                s.perms = parsed
+            }
+            start_sync(mut s)
+        }
+        .ContactsReply(ok, body) => {
+            s.loading_contacts = false
+            if ok {
+                let parsed = std.json.decode<Vec<Contact>>(body) catch {
+                    std.json.Bad { .. } => []
+                }
+                s.contacts = move parsed
+                s.perms.contacts = true
+            } else if body == "permission_denied" {
+                s.perms.contacts = false
+            }
+        }
+        .CallsReply(ok, body) => {
+            s.loading_calls = false
+            if ok {
+                let parsed = std.json.decode<Vec<CallRecord>>(body) catch {
+                    std.json.Bad { .. } => []
+                }
+                s.calls = move parsed
+                s.perms.call_log = true
+            } else if body == "permission_denied" {
+                s.perms.call_log = false
+            }
+        }
+        .MsgsReply(ok, body) => {
+            s.loading_msgs = false
+            if ok {
+                let parsed = std.json.decode<Vec<SmsItem>>(body) catch {
+                    std.json.Bad { .. } => []
+                }
+                s.messages = move parsed
+                s.perms.sms_read = true
+                if s.status_msg.starts_with("Syncing") {
+                    s.status_msg = "Synced ${s.contacts.len()} contacts • ${s.messages.len()} SMS"
+                    s.status_err = false
+                }
+            } else if body == "permission_denied" {
+                s.perms.sms_read = false
+            }
+        }
+        .ActionReply(ok, body) => {
+            let label = match s.pending_action {
+                .Some(a) => a.label.clone()
+                .None => ""
+            }
+            s.pending_action = .None
+            if ok {
+                s.status_err = false
+                if body == "called" {
+                    s.status_msg = "Calling $label..."
+                } else if body == "dialed" {
+                    s.status_msg = "Opened dialer for $label"
+                } else if body == "sent" {
+                    s.status_msg = "SMS sent to $label"
+                    start_sync(mut s)
+                } else if body == "composer" {
+                    s.status_msg = "Opened SMS composer for $label"
+                } else if body == "opened" {
+                    s.status_msg = "Opened Contacts editor"
+                } else {
+                    s.status_msg = "Done"
+                }
+                cmds.haptic(.Success)
+            } else {
+                s.status_err = true
+                s.status_msg = "Failed: $body"
+                cmds.haptic(.Error)
+            }
+        }
         .SelectTab(idx) => {
-            s.tab = if idx > 2 { 0 } else { idx }
+            s.tab = idx
             cmds.haptic(.Select)
         }
         .PressDigit(d) => {
-            if !s.in_call && s.dialed.len() < 24 {
+            if s.dialed.len() < 24 {
                 s.dialed.push(d)
                 cmds.haptic(.Light)
             }
         }
         .Backspace => {
-            if !s.in_call && s.dialed.len() > 0 {
-                s.dialed = pop_char(s.dialed)
+            if !s.dialed.is_empty() {
+                s.dialed = s.dialed[0..s.dialed.len() - 1].clone()
                 cmds.haptic(.Light)
             }
         }
-        .ClearDial => {
-            if !s.in_call {
-                s.dialed = ""
-                cmds.haptic(.Light)
-            }
+        .ClearNumber => {
+            s.dialed = ""
+            cmds.haptic(.Light)
         }
-        .StartCall => {
-            if s.in_call { return }
-            let target = s.dialed.trim()
-            if target.len() == 0 {
-                if !s.recent_calls.is_empty() {
-                    let last = s.recent_calls.len() - 1
-                    s.dialed = s.recent_calls[last].number.clone()
-                    cmds.haptic(.Select)
-                }
+        .PlaceCall(num) => {
+            let clean = num.trim()
+            if clean.is_empty() {
+                s.status_msg = "Enter a number to call"
+                s.status_err = true
+                cmds.haptic(.Error)
                 return
             }
-            let name = lookup_name_by_number(s.contacts, target)
-            begin_call(mut s, target, name, mut cmds)
-        }
-        .SystemDial => {
-            let target = if s.in_call { s.call_number.trim() } else { s.dialed.trim() }
-            if target.len() > 0 {
-                cmds.open_url("tel:$target")
-                cmds.haptic(.Select)
-            }
-        }
-        .CallTick => {
-            if s.in_call {
-                s.call_seconds += 1
-                if !s.recent_calls.is_empty() {
-                    let last = s.recent_calls.len() - 1
-                    if s.recent_calls[last].active {
-                        s.recent_calls[last].seconds = s.call_seconds
-                    }
-                }
-            }
-        }
-        .HangUp => {
-            finish_call(mut s, mut cmds)
-        }
-        .Redial(call_id) => {
-            for i in 0..s.recent_calls.len() {
-                if s.recent_calls[i].id == call_id {
-                    let num = s.recent_calls[i].number.clone()
-                    let name = s.recent_calls[i].name.clone()
-                    s.tab = 0
-                    begin_call(mut s, num, name, mut cmds)
-                    return
-                }
-            }
-        }
-        .EditNewName(t) => { s.new_name = move t }
-        .EditNewPhone(t) => { s.new_phone = move t }
-        .AddContact => {
-            let name = s.new_name.trim()
-            let phone = s.new_phone.trim()
-            if name.len() == 0 || phone.len() == 0 {
-                cmds.haptic(.Warning)
-                return
-            }
-            let id = s.next_contact_id
-            s.next_contact_id += 1
-            s.contacts.push(Contact { id, name: name.clone(), phone: phone.clone(), favorite: false })
-            if s.active_contact_id == 0 { s.active_contact_id = id }
-            s.new_name = ""
-            s.new_phone = ""
-            cmds.haptic(.Success)
-        }
-        .ToggleFavorite(contact_id) => {
-            if find_contact_by_id(s.contacts, contact_id) is .Some(idx) {
-                s.contacts[idx].favorite = !s.contacts[idx].favorite
-                cmds.haptic(.Select)
-            }
-        }
-        .SetContactsFilter(idx) => {
-            s.favorites_only = idx == 1
-            cmds.haptic(.Select)
-        }
-        .CallContact(contact_id) => {
-            if find_contact_by_id(s.contacts, contact_id) is .Some(idx) {
-                let num = s.contacts[idx].phone.clone()
-                let name = s.contacts[idx].name.clone()
-                s.tab = 0
-                begin_call(mut s, num, name, mut cmds)
-            }
-        }
-        .MessageContact(contact_id) => {
-            if find_contact_by_id(s.contacts, contact_id) is .Some(_) {
-                s.active_contact_id = contact_id
-                s.tab = 2
-                cmds.haptic(.Select)
-            }
-        }
-        .DeleteContact(contact_id) => {
-            s.contacts.retain { c => c.id != contact_id }
-            if s.active_contact_id == contact_id {
-                s.active_contact_id = if s.contacts.is_empty() { 0 } else { s.contacts[0].id }
-            }
+            s.dialed = clean.clone()
+            s.action_seq += 1
+            let args = "[${bone.quoted(clean)}]"
+            s.pending_action = .Some(PendingAction {
+                seq: s.action_seq,
+                method: "call",
+                args,
+                label: resolve_contact_name(s.contacts, clean),
+            })
+            s.status_msg = "Placing call to $clean..."
+            s.status_err = false
             cmds.haptic(.Medium)
         }
-        .SelectThread(contact_id) => {
-            s.active_contact_id = contact_id
+        .SetContactSearch(q) => {
+            s.contact_search = move q
+        }
+        .SetContactsFilter(f) => {
+            s.contacts_filter = f
             cmds.haptic(.Select)
         }
-        .EditDraft(t) => { s.msg_draft = move t }
-        .SendMessage => {
-            let draft = s.msg_draft.clone()
-            let before = s.messages.len()
-            append_outgoing_message(mut s, draft, mut cmds)
-            if s.messages.len() > before { s.msg_draft = "" }
+        .ToggleAddContact => {
+            s.show_add_contact = !s.show_add_contact
+            cmds.haptic(.Light)
         }
-        .SendQuickReply(reply) => {
-            append_outgoing_message(mut s, reply, mut cmds)
+        .SetNewContactName(v) => {
+            s.new_contact_name = move v
+        }
+        .SetNewContactPhone(v) => {
+            s.new_contact_phone = move v
+        }
+        .SaveNewContact => {
+            let name = s.new_contact_name.trim()
+            let phone = s.new_contact_phone.trim()
+            if name.is_empty() && phone.is_empty() {
+                s.status_msg = "Enter contact name or number"
+                s.status_err = true
+                cmds.haptic(.Error)
+                return
+            }
+            s.action_seq += 1
+            let args = "[${bone.quoted(name)},${bone.quoted(phone)}]"
+            s.pending_action = .Some(PendingAction {
+                seq: s.action_seq,
+                method: "add_contact",
+                args,
+                label: name.clone(),
+            })
+            s.new_contact_name = ""
+            s.new_contact_phone = ""
+            s.show_add_contact = false
+            cmds.haptic(.Medium)
+        }
+        .SetMsgSearch(q) => {
+            s.msg_search = move q
+        }
+        .OpenThread(addr) => {
+            s.active_thread = move addr
+            cmds.haptic(.Light)
+        }
+        .CloseThread => {
+            s.active_thread = ""
+        }
+        .SetNewSmsTo(addr) => {
+            s.new_sms_to = move addr
+        }
+        .StartNewThread => {
+            let target = s.new_sms_to.trim()
+            if !target.is_empty() {
+                s.active_thread = target
+                s.new_sms_to = ""
+                cmds.haptic(.Light)
+            }
+        }
+        .SetDraftMsg(text) => {
+            s.draft_msg = move text
+        }
+        .SendMessage => {
+            let text = s.draft_msg.trim()
+            let addr = s.active_thread.trim()
+            if addr.is_empty() || text.is_empty() {
+                return
+            }
+            s.draft_msg = ""
+            let next_id = s.messages.len() + 1000
+            let updated: Vec<SmsItem> = [SmsItem {
+                id: next_id,
+                address: addr.clone(),
+                body: text.clone(),
+                outgoing: true,
+                date_ms: 0,
+            }]
+            for i in 0..s.messages.len() {
+                updated.push(s.messages[i].clone())
+            }
+            s.messages = move updated
+            s.action_seq += 1
+            let args = "[${bone.quoted(addr)},${bone.quoted(text)}]"
+            s.pending_action = .Some(PendingAction {
+                seq: s.action_seq,
+                method: "send_sms",
+                args,
+                label: resolve_contact_name(s.contacts, addr),
+            })
+            s.status_msg = "Sending SMS..."
+            s.status_err = false
+            cmds.haptic(.Medium)
+        }
+        .SendQuickReply(text) => {
+            let addr = s.active_thread.trim()
+            if addr.is_empty() { return }
+            let next_id = s.messages.len() + 1000
+            let updated: Vec<SmsItem> = [SmsItem {
+                id: next_id,
+                address: addr.clone(),
+                body: text.clone(),
+                outgoing: true,
+                date_ms: 0,
+            }]
+            for i in 0..s.messages.len() {
+                updated.push(s.messages[i].clone())
+            }
+            s.messages = move updated
+            s.action_seq += 1
+            let args = "[${bone.quoted(addr)},${bone.quoted(text)}]"
+            s.pending_action = .Some(PendingAction {
+                seq: s.action_seq,
+                method: "send_sms",
+                args,
+                label: resolve_contact_name(s.contacts, addr),
+            })
+            s.status_msg = "Sending quick reply..."
+            s.status_err = false
+            cmds.haptic(.Medium)
+        }
+        .MessageContact(number) => {
+            s.tab = 2
+            s.active_thread = move number
+            cmds.haptic(.Light)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Theme {
+    bg: bone.Color
+    surface: bone.Color
+    subtle: bone.Color
+    border: bone.Color
+    ink: bone.Color
+    muted: bone.Color
+    crimson: bone.Color
+    emerald: bone.Color
+    amber: bone.Color
+}
+
+priv fn palette(dark: bool) -> Theme {
+    if dark {
+        Theme {
+            bg: bone.rgb(0x111113),
+            surface: bone.rgb(0x1C1C20),
+            subtle: bone.rgb(0x27272D),
+            border: bone.rgb(0x2E2E36),
+            ink: bone.rgb(0xF5F5F7),
+            muted: bone.rgb(0x9E9EA8),
+            crimson: bone.rgb(0xE11D48),
+            emerald: bone.rgb(0x22C55E),
+            amber: bone.rgb(0xF59E0B),
+        }
+    } else {
+        Theme {
+            bg: bone.rgb(0xF8F8FA),
+            surface: bone.WHITE,
+            subtle: bone.rgb(0xEFEFF4),
+            border: bone.rgb(0xE4E4EA),
+            ink: bone.rgb(0x141418),
+            muted: bone.rgb(0x64646F),
+            crimson: bone.rgb(0xDC1F3A),
+            emerald: bone.rgb(0x16A34A),
+            amber: bone.rgb(0xD97706),
         }
     }
 }
 
 pub fn draw(s: State, mut v: bone.View<Msg>) {
-    let p = palette(v.env.dark)
-    v.status_bar(if v.env.dark { .Light } else { .Dark })
-    if s.in_call { v.every("call_tick", 1000.0, .CallTick) }
+    let t = palette(v.env.dark)
+    v.on_open(.Bootstrap)
 
-    v.col("root", bone.Style {
-        flex: 1.0
-        background: p.bg
-        padding_top: v.env.top + 12.0
-        padding_bottom: v.env.bottom + 8.0
-        padding_left: v.env.left + 16.0
-        padding_right: v.env.right + 16.0
-        gap: 12.0
-    }) { v =>
-        draw_header(s, p, mut v)
-        if s.tab == 0 {
-            draw_keypad_tab(s, p, mut v)
-        } else if s.tab == 1 {
-            draw_contacts_tab(s, p, mut v)
-        } else {
-            draw_messages_tab(s, p, mut v)
+    // Wire real Android OS calls
+    if s.requesting_perms {
+        v.call("perms_${s.perm_seq}", "dial", "request_perms", "[]") { move r =>
+            .PermsReply(r.ok, r.body.clone())
         }
     }
-}
-
-priv fn draw_header(s: State, p: Palette, mut v: bone.View<Msg>) {
-    v.row("header", bone.Style { justify: .Between, align: .Center }) { v =>
-        v.row("brand", bone.Style { gap: 10.0, align: .Center }) { v =>
-            v.space("dot", bone.Style { width: 12.0, height: 12.0, radius: 6.0, background: p.accent })
-            v.text("title", "Blood Dialer", bone.Style { color: p.ink, font_size: 22.0, weight: .Bold })
+    if s.loading_contacts {
+        v.call("contacts_${s.sync_seq}", "dial", "load_contacts", "[]") { move r =>
+            .ContactsReply(r.ok, r.body.clone())
         }
-        v.row("ver_pill", bone.Style {
-            padding_x: 10.0
-            padding_y: 4.0
-            radius: 12.0
-            background: p.accent.fade(0.18)
-            border_width: 1.0
-            border_color: p.accent.fade(0.5)
-        }) { v =>
-            v.text("version", "v1.1.0", bone.Style { color: p.accent, font_size: 12.0, weight: .Bold })
+    }
+    if s.loading_calls {
+        v.call("calls_${s.sync_seq}", "dial", "load_call_log", "[]") { move r =>
+            .CallsReply(r.ok, r.body.clone())
+        }
+    }
+    if s.loading_msgs {
+        v.call("msgs_${s.sync_seq}", "dial", "load_messages", "[]") { move r =>
+            .MsgsReply(r.ok, r.body.clone())
+        }
+    }
+    if s.pending_action is .Some(act) {
+        v.call("act_${act.seq}", "dial", act.method, act.args) { move r =>
+            .ActionReply(r.ok, r.body.clone())
         }
     }
 
-    v.segments(
-        "tabs"
-        ["Keypad", "Contacts", "Messages"]
-        s.tab
-        bone.SegmentLook {
-            background: p.seg_bg
-            mark: p.seg_mark
-            color: p.muted
-            color_on: p.ink
-            radius: 10.0
-            font_size: 13.0
-        }
-        bone.Style { height: 38.0 }
-        |idx| { .SelectTab(idx) }
-    )
-}
+    let top_pad = if v.env.top > 12.0 { v.env.top + 8.0 } else { 16.0 }
+    let bot_pad = if v.env.bottom > 12.0 { v.env.bottom + 8.0 } else { 16.0 }
 
-priv fn draw_keypad_tab(s: State, p: Palette, mut v: bone.View<Msg>) {
-    v.scroll("keypad_page", bone.Style { flex: 1.0, gap: 14.0, padding_bottom: 16.0 }) { v =>
-        if s.in_call {
-            draw_active_call(s, p, mut v)
-        } else {
-            draw_dial_pad(s, p, mut v)
-        }
-        draw_recent_calls(s, p, mut v)
-    }
-}
-
-priv fn draw_active_call(s: State, p: Palette, mut v: bone.View<Msg>) {
-    v.col("active_call", bone.Style {
-        background: p.card
-        border_width: 1.0
-        border_color: p.call_green.fade(0.5)
-        radius: 18.0
-        padding: 20.0
-        align: .Center
-        gap: 10.0
-    }) { v =>
-        v.row("status_badge", bone.Style {
-            padding_x: 10.0
-            padding_y: 4.0
-            radius: 10.0
-            background: p.call_green.fade(0.18)
-            gap: 6.0
-            align: .Center
-        }) { v =>
-            v.space("pulse", bone.Style { width: 8.0, height: 8.0, radius: 4.0, background: p.call_green })
-            v.text("label", "In Call", bone.Style { color: p.call_green, font_size: 12.0, weight: .Semibold })
-        }
-        v.text("callee", s.call_name, bone.Style { color: p.ink, font_size: 24.0, weight: .Bold })
-        v.text("number", s.call_number, bone.Style { color: p.muted, font_size: 15.0, font: .Mono })
-        v.text("timer", format_duration(s.call_seconds), bone.Style {
-            color: p.call_green
-            font_size: 32.0
-            weight: .Bold
-            tabular: true
-            font: .Mono
-        })
-        v.row("actions", bone.Style { gap: 10.0, width_pct: 100.0, margin_top: 8.0 }) { v =>
-            v.button("hangup", "Hang Up", .HangUp, bone.Style {
-                flex: 1.0
-                height: 50.0
-                radius: 14.0
-                background: p.accent
-                color: bone.WHITE
-                font_size: 16.0
-                weight: .Bold
-                press_scale: 0.97
-                press_opacity: 0.85
-            })
-            v.button("system_dial", "System Dialer", .SystemDial, bone.Style {
-                height: 50.0
-                padding_x: 14.0
-                radius: 14.0
-                background: p.subtle
-                color: p.ink
-                font_size: 13.0
-                weight: .Semibold
-                press_opacity: 0.75
+    v.col("page", bone.Style {
+        flex: 1.0,
+        background: t.bg,
+        padding_top: top_pad,
+        padding_bottom: bot_pad,
+    }) { mut v =>
+        // Top header
+        v.row("header", bone.Style {
+            padding_x: 16.0,
+            padding_bottom: 10.0,
+            justify: .Between,
+            align: .Center,
+            gap: 8.0,
+        }) { mut v =>
+            v.row("brand", bone.Style { align: .Center, gap: 8.0 }) { mut v =>
+                v.space("dot", bone.Style { width: 10.0, height: 10.0, radius: 5.0, background: t.crimson })
+                v.text("title", "Blood Dialer", bone.Style { color: t.ink, font_size: 22.0, weight: .Bold })
+                v.col("ver", bone.Style {
+                    background: t.crimson.fade(0.14),
+                    border_width: 1.0,
+                    border_color: t.crimson.fade(0.35),
+                    radius: 999.0,
+                    padding_x: 8.0,
+                    padding_y: 2.0,
+                }) { mut v =>
+                    v.text("v", "v2.0.0", bone.Style { color: t.crimson, font_size: 11.0, weight: .Semibold, font: .Mono })
+                }
+            }
+            v.button("sync", "Sync", .SyncAll, bone.Style {
+                background: t.subtle,
+                color: t.ink,
+                radius: 10.0,
+                padding_x: 12.0,
+                padding_y: 6.0,
+                font_size: 13.0,
+                weight: .Semibold,
             })
         }
-    }
-}
 
-priv fn draw_dial_pad(s: State, p: Palette, mut v: bone.View<Msg>) {
-    let matched = if s.dialed.len() > 0 { lookup_name_by_number(s.contacts, s.dialed) } else { "" }
-    v.col("display", bone.Style {
-        background: p.card
-        border_width: 1.0
-        border_color: p.border
-        radius: 16.0
-        padding: 16.0
-        gap: 6.0
-    }) { v =>
-        v.row("top_row", bone.Style { justify: .Between, align: .Center }) { v =>
-            let hint = if s.dialed.len() == 0 { "Enter a number" } else if matched != "Unknown" { matched } else { "Unsaved number" }
-            v.text("hint", hint, bone.Style { color: p.muted, font_size: 12.0, weight: .Medium })
-            v.row("edit_btns", bone.Style { gap: 6.0 }) { v =>
-                v.button("back", "Del", .Backspace, bone.Style {
-                    padding_x: 10.0
-                    padding_y: 4.0
-                    radius: 8.0
-                    background: p.subtle
-                    color: p.ink
-                    font_size: 12.0
-                    weight: .Semibold
-                    press_opacity: 0.7
+        // Permission banner when any Android permission is missing
+        if s.perms_checked && !all_perms_granted(s.perms) {
+            v.row("perm_bar", bone.Style {
+                margin_x: 16.0,
+                margin_bottom: 8.0,
+                padding: 10.0,
+                radius: 12.0,
+                background: t.amber.fade(0.14),
+                border_width: 1.0,
+                border_color: t.amber.fade(0.35),
+                justify: .Between,
+                align: .Center,
+                gap: 8.0,
+            }) { mut v =>
+                v.lines("hint", "Allow Contacts, Phone & SMS to sync real data", 2, bone.Style {
+                    flex: 1.0,
+                    color: t.ink,
+                    font_size: 12.0,
                 })
-                v.button("clear", "Clear", .ClearDial, bone.Style {
-                    padding_x: 10.0
-                    padding_y: 4.0
-                    radius: 8.0
-                    background: p.subtle
-                    color: p.muted
-                    font_size: 12.0
-                    weight: .Semibold
-                    press_opacity: 0.7
+                v.button("grant", "Grant", .RequestPerms, bone.Style {
+                    background: t.amber,
+                    color: bone.WHITE,
+                    radius: 8.0,
+                    padding_x: 12.0,
+                    padding_y: 6.0,
+                    font_size: 12.0,
+                    weight: .Bold,
                 })
             }
         }
-        let shown = if s.dialed.len() > 0 { s.dialed.clone() } else { "Tap digits below" }
-        v.lines("number", shown, 1, bone.Style {
-            color: if s.dialed.len() > 0 { p.ink } else { p.muted }
-            font_size: if s.dialed.len() > 0 { 28.0 } else { 18.0 }
-            weight: .Bold
-            tabular: true
-            font: .Mono
-        })
-    }
 
-    v.col("pad", bone.Style { gap: 10.0 }) { v =>
-        draw_digit_row("row0", [("k1", "1", ""), ("k2", "2", "ABC"), ("k3", "3", "DEF")], p, mut v)
-        draw_digit_row("row1", [("k4", "4", "GHI"), ("k5", "5", "JKL"), ("k6", "6", "MNO")], p, mut v)
-        draw_digit_row("row2", [("k7", "7", "PQRS"), ("k8", "8", "TUV"), ("k9", "9", "WXYZ")], p, mut v)
-        draw_digit_row("row3", [("kstar", "*", ""), ("k0", "0", "+"), ("khash", "#", "")], p, mut v)
-    }
+        // Status feedback bar
+        if !s.status_msg.is_empty() {
+            let sc = if s.status_err { t.crimson } else { t.emerald }
+            v.col("status", bone.Style {
+                margin_x: 16.0,
+                margin_bottom: 8.0,
+                padding_x: 12.0,
+                padding_y: 7.0,
+                radius: 10.0,
+                background: sc.fade(0.12),
+                border_width: 1.0,
+                border_color: sc.fade(0.3),
+            }) { mut v =>
+                v.lines("text", s.status_msg, 1, bone.Style { color: sc, font_size: 12.0, weight: .Semibold })
+            }
+        }
 
-    v.row("call_bar", bone.Style { gap: 10.0 }) { v =>
-        v.button("call", "Call", .StartCall, bone.Style {
-            flex: 1.0
-            height: 52.0
-            radius: 14.0
-            background: p.call_green
-            color: bone.WHITE
-            font_size: 17.0
-            weight: .Bold
-            press_scale: 0.97
-            press_opacity: 0.85
-        })
-        v.button("system_dial", "System Dialer", .SystemDial, bone.Style {
-            height: 52.0
-            padding_x: 14.0
-            radius: 14.0
-            background: p.card
-            border_width: 1.0
-            border_color: p.border
-            color: p.ink
-            font_size: 13.0
-            weight: .Semibold
-            press_opacity: 0.75
-        })
+        // 3-tab selector
+        v.col("tab_wrap", bone.Style { padding_x: 16.0, padding_bottom: 10.0 }) { mut v =>
+            let tab_look = bone.SegmentLook {
+                background: t.subtle,
+                mark: t.surface,
+                color: t.muted,
+                color_on: t.ink,
+                radius: 12.0,
+            }
+            v.segments("tabs", ["Keypad", "Contacts", "Messages"], s.tab, tab_look, bone.Style {}) { idx =>
+                .SelectTab(idx)
+            }
+        }
+
+        // Tab content
+        if s.tab == 0 {
+            draw_keypad(s, t, mut v)
+        } else if s.tab == 1 {
+            draw_contacts(s, t, mut v)
+        } else {
+            draw_messages(s, t, mut v)
+        }
     }
 }
 
-priv fn draw_digit_row(row_key: str, keys: Vec<(str, str, str)>, p: Palette, mut v: bone.View<Msg>) {
-    v.row(row_key, bone.Style { gap: 10.0 }) { v =>
-        for item in keys {
-            let (k, digit, sub) = item
-            v.col(k, bone.Style {
-                flex: 1.0
-                height: 58.0
-                radius: 14.0
-                background: p.card
-                border_width: 1.0
-                border_color: p.border
-                align: .Center
-                justify: .Center
-                gap: 1.0
-                press_scale: 0.96
-                press_opacity: 0.75
-            }) { v =>
-                v.on_press(.PressDigit(digit.clone()))
-                v.text("d", digit, bone.Style { color: p.ink, font_size: 22.0, weight: .Bold })
-                if sub.len() > 0 {
-                    v.text("sub", sub, bone.Style { color: p.muted, font_size: 10.0, weight: .Medium })
+priv fn draw_keypad(s: State, t: Theme, mut v: bone.View<Msg>) {
+    v.scroll("keypad_scroll", bone.Style { flex: 1.0, padding_x: 16.0, gap: 12.0 }) { mut v =>
+        // Number display card
+        v.col("display", bone.Style {
+            background: t.surface,
+            border_width: 1.0,
+            border_color: t.border,
+            radius: 16.0,
+            padding: 14.0,
+            gap: 8.0,
+        }) { mut v =>
+            v.row("top", bone.Style { justify: .Between, align: .Center }) { mut v =>
+                let who = if s.dialed.is_empty() { "Enter a number" } else { resolve_contact_name(s.contacts, s.dialed) }
+                v.lines("who", who, 1, bone.Style { color: t.muted, font_size: 13.0 })
+                v.row("edit", bone.Style { gap: 6.0 }) { mut v =>
+                    v.button("del", "Del", .Backspace, bone.Style {
+                        background: t.subtle, color: t.ink, radius: 8.0, padding_x: 10.0, padding_y: 5.0, font_size: 12.0, weight: .Semibold,
+                    })
+                    v.button("clr", "Clear", .ClearNumber, bone.Style {
+                        background: t.subtle, color: t.muted, radius: 8.0, padding_x: 10.0, padding_y: 5.0, font_size: 12.0, weight: .Semibold,
+                    })
+                }
+            }
+            let shown = if s.dialed.is_empty() { "Tap digits below" } else { s.dialed }
+            v.lines("num", shown, 1, bone.Style {
+                color: if s.dialed.is_empty() { t.muted } else { t.ink },
+                font_size: 24.0,
+                weight: .Bold,
+                font: .Mono,
+            })
+        }
+
+        // 3x4 keypad
+        let rows: Vec<Vec<(str, str)>> = [
+            [("1", ""), ("2", "ABC"), ("3", "DEF")],
+            [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
+            [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
+            [("*", ""), ("0", "+"), ("#", "")],
+        ]
+        v.col("pad", bone.Style { gap: 8.0 }) { mut v =>
+            for r in 0..rows.len() {
+                v.row("r_$r", bone.Style { gap: 8.0 }) { mut v =>
+                    for c in 0..rows[r].len() {
+                        let (digit, sub) = rows[r][c]
+                        v.col("k_${digit}", bone.Style {
+                            flex: 1.0,
+                            background: t.surface,
+                            border_width: 1.0,
+                            border_color: t.border,
+                            radius: 14.0,
+                            padding_y: 10.0,
+                            align: .Center,
+                            justify: .Center,
+                            press_opacity: 0.7,
+                        }) { mut v =>
+                            v.on_press(.PressDigit(digit.clone()))
+                            v.text("d", digit, bone.Style { color: t.ink, font_size: 20.0, weight: .Bold })
+                            if !sub.is_empty() {
+                                v.text("s", sub, bone.Style { color: t.muted, font_size: 10.0 })
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
-}
 
-priv fn draw_recent_calls(s: State, p: Palette, mut v: bone.View<Msg>) {
-    v.col("recents", bone.Style { gap: 8.0, margin_top: 4.0 }) { v =>
-        v.row("head", bone.Style { justify: .Between, align: .Center }) { v =>
-            v.text("title", "Recent Calls", bone.Style { color: p.ink, font_size: 16.0, weight: .Bold })
-            v.text("count", "${s.recent_calls.len()}", bone.Style { color: p.muted, font_size: 12.0, weight: .Semibold })
+        // Call & Message actions
+        v.row("actions", bone.Style { gap: 10.0 }) { mut v =>
+            v.button("call_btn", "Place Call", .PlaceCall(s.dialed.clone()), bone.Style {
+                flex: 1.0,
+                background: t.emerald,
+                color: bone.WHITE,
+                radius: 14.0,
+                padding_y: 14.0,
+                font_size: 16.0,
+                weight: .Bold,
+            })
+            if !s.dialed.is_empty() {
+                v.button("sms_btn", "SMS", .MessageContact(s.dialed.clone()), bone.Style {
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    color: t.ink,
+                    radius: 14.0,
+                    padding_x: 18.0,
+                    padding_y: 14.0,
+                    font_size: 15.0,
+                    weight: .Semibold,
+                })
+            }
         }
-        if s.recent_calls.is_empty() {
-            v.col("empty", bone.Style {
-                background: p.card
-                border_width: 1.0
-                border_color: p.border
-                radius: 14.0
-                padding: 16.0
-                align: .Center
-            }) { v =>
-                v.text("msg", "No recent calls yet", bone.Style { color: p.muted, font_size: 13.0 })
+
+        // Real Recent Calls from device call log
+        v.row("rec_head", bone.Style { justify: .Between, align: .Center, padding_top: 4.0 }) { mut v =>
+            v.text("lbl", "Recent Calls", bone.Style { color: t.ink, font_size: 16.0, weight: .Bold })
+            v.text("cnt", "${s.calls.len()}", bone.Style { color: t.muted, font_size: 13.0, font: .Mono })
+        }
+        if s.calls.is_empty() {
+            v.col("empty_calls", bone.Style {
+                background: t.surface, border_width: 1.0, border_color: t.border, radius: 14.0, padding: 14.0,
+            }) { mut v =>
+                let txt = if s.perms.call_log { "No recent calls found on device." } else { "Tap Grant above to load your real Call Log." }
+                v.lines("m", txt, 2, bone.Style { color: t.muted, font_size: 13.0 })
             }
         } else {
-            for k in 0..s.recent_calls.len() {
-                let idx = s.recent_calls.len() - 1 - k
-                let entry = s.recent_calls[idx]
-                v.row("call_${entry.id}", bone.Style {
-                    background: p.card
-                    border_width: 1.0
-                    border_color: p.border
-                    radius: 14.0
-                    padding: 12.0
-                    justify: .Between
-                    align: .Center
-                    gap: 10.0
-                }) { v =>
-                    v.col("info", bone.Style { flex: 1.0, gap: 2.0 }) { v =>
-                        v.lines("name", entry.name, 1, bone.Style { color: p.ink, font_size: 14.0, weight: .Semibold })
-                        let dur = if entry.active { "Live · ${format_duration(entry.seconds)}" } else { format_duration(entry.seconds) }
-                        v.lines("meta", "${entry.number} · $dur", 1, bone.Style { color: p.muted, font_size: 12.0, font: .Mono })
+            for i in 0..s.calls.len() {
+                let c = s.calls[i]
+                let who = if !c.name.is_empty() { c.name.clone() } else { resolve_contact_name(s.contacts, c.number) }
+                let meta = "${call_type_label(c.call_type)} • ${format_duration(c.duration_s)} • ${c.number}"
+                v.row("call_${c.id}", bone.Style {
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 14.0,
+                    padding: 12.0,
+                    justify: .Between,
+                    align: .Center,
+                    gap: 8.0,
+                }) { mut v =>
+                    v.col("info", bone.Style { flex: 1.0, gap: 2.0 }) { mut v =>
+                        v.lines("n", who, 1, bone.Style { color: t.ink, font_size: 15.0, weight: .Semibold })
+                        v.lines("m", meta, 1, bone.Style { color: t.muted, font_size: 12.0 })
                     }
-                    v.button("redial", "Call", .Redial(entry.id), bone.Style {
-                        padding_x: 12.0
-                        padding_y: 8.0
-                        radius: 10.0
-                        background: p.call_green.fade(0.18)
-                        color: p.call_green
-                        font_size: 12.0
-                        weight: .Bold
-                        press_opacity: 0.7
+                    v.button("cb", "Call", .PlaceCall(c.number.clone()), bone.Style {
+                        background: t.emerald.fade(0.14),
+                        color: t.emerald,
+                        radius: 10.0,
+                        padding_x: 12.0,
+                        padding_y: 7.0,
+                        font_size: 13.0,
+                        weight: .Bold,
                     })
                 }
             }
@@ -664,308 +835,278 @@ priv fn draw_recent_calls(s: State, p: Palette, mut v: bone.View<Msg>) {
     }
 }
 
-priv fn draw_contacts_tab(s: State, p: Palette, mut v: bone.View<Msg>) {
-    v.scroll("contacts_page", bone.Style { flex: 1.0, gap: 12.0, padding_bottom: 16.0 }) { v =>
-        v.col("add_card", bone.Style {
-            background: p.card
-            border_width: 1.0
-            border_color: p.border
-            radius: 16.0
-            padding: 14.0
-            gap: 10.0
-        }) { v =>
-            v.text("title", "Add Contact", bone.Style { color: p.ink, font_size: 15.0, weight: .Bold })
-            v.field(
-                "new_name"
-                s.new_name
-                bone.Field { placeholder: "Full name", capitalize: .Words, return_key: .Next, tint: p.accent }
-                bone.Style {
-                    height: 42.0
-                    padding_x: 12.0
-                    radius: 10.0
-                    background: p.bg
-                    border_width: 1.0
-                    border_color: p.border
-                    color: p.ink
-                    font_size: 14.0
-                }
-            ) { move t => .EditNewName(move t) }
-            v.field(
-                "new_phone"
-                s.new_phone
-                bone.Field { placeholder: "Phone number (e.g. +1-555-0199)", keyboard: .Phone, return_key: .Done, tint: p.accent }
-                bone.Style {
-                    height: 42.0
-                    padding_x: 12.0
-                    radius: 10.0
-                    background: p.bg
-                    border_width: 1.0
-                    border_color: p.border
-                    color: p.ink
-                    font_size: 14.0
-                }
-            ) { move t => .EditNewPhone(move t) }
-            v.on_submit(.AddContact)
-            v.button("add_btn", "Add Contact", .AddContact, bone.Style {
-                height: 42.0
-                radius: 10.0
-                background: p.accent
-                color: bone.WHITE
-                font_size: 14.0
-                weight: .Bold
-                press_scale: 0.98
-                press_opacity: 0.85
+priv fn draw_contacts(s: State, t: Theme, mut v: bone.View<Msg>) {
+    v.scroll("contacts_scroll", bone.Style { flex: 1.0, padding_x: 16.0, gap: 10.0 }) { mut v =>
+        // Search + Add button
+        v.row("bar", bone.Style { gap: 8.0, align: .Center }) { mut v =>
+            v.field("csearch", s.contact_search, bone.Field { placeholder: "Search real contacts...", autocorrect: false }, bone.Style {
+                flex: 1.0,
+                height: 42.0,
+                background: t.surface,
+                border_width: 1.0,
+                border_color: t.border,
+                radius: 12.0,
+                padding_x: 12.0,
+                color: t.ink,
+                font_size: 14.0,
+            }) { move txt => .SetContactSearch(move txt) }
+            v.button("add_btn", if s.show_add_contact { "Close" } else { "+ Add" }, .ToggleAddContact, bone.Style {
+                background: t.crimson,
+                color: bone.WHITE,
+                radius: 12.0,
+                padding_x: 14.0,
+                padding_y: 10.0,
+                font_size: 13.0,
+                weight: .Bold,
             })
         }
 
-        v.segments(
-            "filter"
-            ["All", "Favorites"]
-            if s.favorites_only { 1 } else { 0 }
-            bone.SegmentLook {
-                background: p.seg_bg
-                mark: p.seg_mark
-                color: p.muted
-                color_on: p.ink
-                radius: 10.0
-                font_size: 13.0
-            }
-            bone.Style { height: 34.0 }
-            |idx| { .SetContactsFilter(idx) }
-        )
+        // All / Favorites filter
+        let f_look = bone.SegmentLook { background: t.subtle, mark: t.surface, color: t.muted, color_on: t.ink, radius: 10.0 }
+        v.segments("cfilter", ["All (${s.contacts.len()})", "Favorites"], s.contacts_filter, f_look, bone.Style {}) { idx =>
+            .SetContactsFilter(idx)
+        }
 
-        let visible_count: u64 = 0
+        if s.show_add_contact {
+            v.col("add_form", bone.Style {
+                background: t.surface, border_width: 1.0, border_color: t.border, radius: 14.0, padding: 12.0, gap: 8.0,
+            }) { mut v =>
+                v.text("h", "Add to Android Contacts", bone.Style { color: t.ink, font_size: 14.0, weight: .Bold })
+                v.field("cname", s.new_contact_name, bone.Field { placeholder: "Name" }, bone.Style {
+                    height: 40.0, background: t.subtle, radius: 10.0, padding_x: 10.0, color: t.ink, font_size: 14.0,
+                }) { move txt => .SetNewContactName(move txt) }
+                v.field("cphone", s.new_contact_phone, bone.Field { placeholder: "Phone number", keyboard: .Phone }, bone.Style {
+                    height: 40.0, background: t.subtle, radius: 10.0, padding_x: 10.0, color: t.ink, font_size: 14.0,
+                }) { move txt => .SetNewContactPhone(move txt) }
+                v.button("save_c", "Open Android Contact Editor", .SaveNewContact, bone.Style {
+                    background: t.crimson, color: bone.WHITE, radius: 10.0, padding_y: 10.0, font_size: 13.0, weight: .Bold,
+                })
+            }
+        }
+
+        let q = ascii_lower(s.contact_search.trim())
+        let shown: u64 = 0
         for i in 0..s.contacts.len() {
-            if !s.favorites_only || s.contacts[i].favorite { visible_count += 1 }
-        }
-
-        v.row("list_head", bone.Style { justify: .Between, align: .Center }) { v =>
-            let heading = if s.favorites_only { "Favorite Contacts" } else { "Contacts" }
-            v.text("title", heading, bone.Style { color: p.ink, font_size: 16.0, weight: .Bold })
-            v.text("count", "$visible_count shown", bone.Style { color: p.muted, font_size: 12.0 })
-        }
-
-        if visible_count == 0 {
-            v.col("empty", bone.Style {
-                background: p.card
-                border_width: 1.0
-                border_color: p.border
-                radius: 14.0
-                padding: 18.0
-                align: .Center
-            }) { v =>
-                let note = if s.favorites_only { "No favorite contacts yet. Star a contact to pin it here." } else { "No contacts yet. Add one above." }
-                v.text("msg", note, bone.Style { color: p.muted, font_size: 13.0, text_align: .Center })
+            let c = s.contacts[i]
+            if s.contacts_filter == 1 && !c.favorite { continue }
+            if !q.is_empty() {
+                let hay = ascii_lower("${c.name} ${c.number}")
+                if !hay.contains(q) { continue }
             }
-        } else {
-            for i in 0..s.contacts.len() {
-                let c = s.contacts[i]
-                if s.favorites_only && !c.favorite { continue }
-                v.col("c_${c.id}", bone.Style {
-                    background: p.card
-                    border_width: 1.0
-                    border_color: if c.favorite { p.star_gold.fade(0.45) } else { p.border }
-                    radius: 14.0
-                    padding: 12.0
-                    gap: 10.0
-                }) { v =>
-                    v.row("top", bone.Style { gap: 10.0, align: .Center }) { v =>
-                        v.col("avatar", bone.Style {
-                            width: 40.0
-                            height: 40.0
-                            radius: 20.0
-                            background: if c.favorite { p.star_gold.fade(0.18) } else { p.accent.fade(0.16) }
-                            align: .Center
-                            justify: .Center
-                        }) { v =>
-                            v.text("init", initials_of(c.name), bone.Style {
-                                color: if c.favorite { p.star_gold } else { p.accent }
-                                font_size: 14.0
-                                weight: .Bold
+            shown += 1
+            v.row("c_${c.id}", bone.Style {
+                background: t.surface,
+                border_width: 1.0,
+                border_color: t.border,
+                radius: 14.0,
+                padding: 12.0,
+                justify: .Between,
+                align: .Center,
+                gap: 8.0,
+            }) { mut v =>
+                v.col("info", bone.Style { flex: 1.0, gap: 2.0 }) { mut v =>
+                    let title = if c.favorite { "★ ${c.name}" } else { c.name.clone() }
+                    v.lines("n", title, 1, bone.Style { color: t.ink, font_size: 15.0, weight: .Bold })
+                    v.lines("p", c.number, 1, bone.Style { color: t.muted, font_size: 12.0, font: .Mono })
+                }
+                v.row("acts", bone.Style { gap: 6.0 }) { mut v =>
+                    v.button("call", "Call", .PlaceCall(c.number.clone()), bone.Style {
+                        background: t.emerald, color: bone.WHITE, radius: 9.0, padding_x: 11.0, padding_y: 7.0, font_size: 12.0, weight: .Bold,
+                    })
+                    v.button("msg", "SMS", .MessageContact(c.number.clone()), bone.Style {
+                        background: t.subtle, color: t.ink, radius: 9.0, padding_x: 11.0, padding_y: 7.0, font_size: 12.0, weight: .Semibold,
+                    })
+                }
+            }
+        }
+
+        if shown == 0 {
+            v.col("empty_c", bone.Style {
+                background: t.surface, border_width: 1.0, border_color: t.border, radius: 14.0, padding: 16.0,
+            }) { mut v =>
+                let msg = if !s.perms.contacts {
+                    "Grant Contacts permission above to read your real phone contacts."
+                } else {
+                    "No matching contacts."
+                }
+                v.lines("t", msg, 2, bone.Style { color: t.muted, font_size: 13.0 })
+            }
+        }
+    }
+}
+
+priv fn draw_messages(s: State, t: Theme, mut v: bone.View<Msg>) {
+    if !s.active_thread.is_empty() {
+        let peer = resolve_contact_name(s.contacts, s.active_thread)
+        v.col("thread_view", bone.Style { flex: 1.0, padding_x: 16.0, gap: 10.0 }) { mut v =>
+            v.row("thead", bone.Style { justify: .Between, align: .Center, gap: 8.0 }) { mut v =>
+                v.button("back", "← Threads", .CloseThread, bone.Style {
+                    background: t.subtle, color: t.ink, radius: 10.0, padding_x: 12.0, padding_y: 7.0, font_size: 13.0, weight: .Semibold,
+                })
+                v.col("who", bone.Style { flex: 1.0, align: .Center }) { mut v =>
+                    v.lines("n", peer, 1, bone.Style { color: t.ink, font_size: 15.0, weight: .Bold })
+                    v.lines("a", s.active_thread, 1, bone.Style { color: t.muted, font_size: 11.0, font: .Mono })
+                }
+                v.button("tcall", "Call", .PlaceCall(s.active_thread.clone()), bone.Style {
+                    background: t.emerald, color: bone.WHITE, radius: 10.0, padding_x: 12.0, padding_y: 7.0, font_size: 12.0, weight: .Bold,
+                })
+            }
+
+            // Messages in chronological order (oldest -> newest)
+            let thread_msgs: Vec<SmsItem> = []
+            let i = s.messages.len()
+            while i > 0 {
+                i -= 1
+                if same_address(s.messages[i].address, s.active_thread) {
+                    thread_msgs.push(s.messages[i].clone())
+                }
+            }
+
+            v.scroll("tscroll", bone.Style { flex: 1.0, gap: 8.0 }) { mut v =>
+                if thread_msgs.is_empty() {
+                    v.text("empty", "Start a new SMS conversation below.", bone.Style { color: t.muted, font_size: 13.0 })
+                }
+                for j in 0..thread_msgs.len() {
+                    let m = thread_msgs[j]
+                    v.row("tm_${m.id}", bone.Style {
+                        justify: if m.outgoing { .End } else { .Start },
+                    }) { mut v =>
+                        v.col("bubble", bone.Style {
+                            max_width: 260.0,
+                            background: if m.outgoing { t.crimson } else { t.surface },
+                            border_width: if m.outgoing { 0.0 } else { 1.0 },
+                            border_color: t.border,
+                            radius: 14.0,
+                            padding_x: 12.0,
+                            padding_y: 9.0,
+                        }) { mut v =>
+                            v.text("body", m.body, bone.Style {
+                                color: if m.outgoing { bone.WHITE } else { t.ink },
+                                font_size: 14.0,
                             })
                         }
-                        v.col("meta", bone.Style { flex: 1.0, gap: 2.0 }) { v =>
-                            v.lines("name", c.name, 1, bone.Style { color: p.ink, font_size: 15.0, weight: .Semibold })
-                            v.lines("phone", c.phone, 1, bone.Style { color: p.muted, font_size: 13.0, font: .Mono })
+                    }
+                }
+            }
+
+            // Quick replies
+            v.row("qreplies", bone.Style { gap: 6.0 }) { mut v =>
+                let quicks = ["On my way!", "Call you back", "Sounds good"]
+                for qi in 0..quicks.len() {
+                    let qr = quicks[qi]
+                    v.button("qr_$qi", qr, .SendQuickReply(qr.clone()), bone.Style {
+                        background: t.subtle,
+                        color: t.ink,
+                        radius: 999.0,
+                        padding_x: 10.0,
+                        padding_y: 6.0,
+                        font_size: 12.0,
+                    })
+                }
+            }
+
+            // SMS composer
+            v.row("composer", bone.Style { gap: 8.0, align: .Center }) { mut v =>
+                v.field("draft", s.draft_msg, bone.Field { placeholder: "Write SMS..." }, bone.Style {
+                    flex: 1.0,
+                    height: 44.0,
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 12.0,
+                    padding_x: 12.0,
+                    color: t.ink,
+                    font_size: 14.0,
+                }) { move txt => .SetDraftMsg(move txt) }
+                v.on_submit(.SendMessage)
+                v.button("send", "Send", .SendMessage, bone.Style {
+                    background: t.crimson,
+                    color: bone.WHITE,
+                    radius: 12.0,
+                    padding_x: 16.0,
+                    padding_y: 11.0,
+                    font_size: 14.0,
+                    weight: .Bold,
+                })
+            }
+        }
+        return
+    }
+
+    // Organized thread list view
+    let threads = build_threads(s.messages, s.contacts, s.msg_search)
+    v.scroll("msgs_scroll", bone.Style { flex: 1.0, padding_x: 16.0, gap: 10.0 }) { mut v =>
+        v.field("msearch", s.msg_search, bone.Field { placeholder: "Search messages or senders...", autocorrect: false }, bone.Style {
+            height: 42.0,
+            background: t.surface,
+            border_width: 1.0,
+            border_color: t.border,
+            radius: 12.0,
+            padding_x: 12.0,
+            color: t.ink,
+            font_size: 14.0,
+        }) { move txt => .SetMsgSearch(move txt) }
+
+        v.row("new_sms", bone.Style { gap: 8.0, align: .Center }) { mut v =>
+            v.field("new_to", s.new_sms_to, bone.Field { placeholder: "New SMS to phone number...", keyboard: .Phone }, bone.Style {
+                flex: 1.0,
+                height: 40.0,
+                background: t.surface,
+                border_width: 1.0,
+                border_color: t.border,
+                radius: 12.0,
+                padding_x: 12.0,
+                color: t.ink,
+                font_size: 13.0,
+            }) { move txt => .SetNewSmsTo(move txt) }
+            v.button("start_sms", "New", .StartNewThread, bone.Style {
+                background: t.crimson, color: bone.WHITE, radius: 10.0, padding_x: 14.0, padding_y: 9.0, font_size: 13.0, weight: .Bold,
+            })
+        }
+
+        if threads.is_empty() {
+            v.col("empty_m", bone.Style {
+                background: t.surface, border_width: 1.0, border_color: t.border, radius: 14.0, padding: 16.0,
+            }) { mut v =>
+                let txt = if !s.perms.sms_read {
+                    "Grant SMS permission above to read and organize your real messages."
+                } else {
+                    "No messages found."
+                }
+                v.lines("t", txt, 2, bone.Style { color: t.muted, font_size: 13.0 })
+            }
+        } else {
+            for i in 0..threads.len() {
+                let th = threads[i]
+                let prefix = if th.last_outgoing { "You: " } else { "" }
+                v.col("th_$i", bone.Style {
+                    background: t.surface,
+                    border_width: 1.0,
+                    border_color: t.border,
+                    radius: 14.0,
+                    padding: 13.0,
+                    gap: 4.0,
+                    press_opacity: 0.72,
+                }) { mut v =>
+                    v.on_press(.OpenThread(th.address.clone()))
+                    v.row("top", bone.Style { justify: .Between, align: .Center, gap: 8.0 }) { mut v =>
+                        v.lines("who", th.title, 1, bone.Style { flex: 1.0, color: t.ink, font_size: 15.0, weight: .Bold })
+                        v.col("cnt", bone.Style {
+                            background: t.subtle, radius: 999.0, padding_x: 8.0, padding_y: 2.0,
+                        }) { mut v =>
+                            v.text("n", "${th.count}", bone.Style { color: t.muted, font_size: 11.0, font: .Mono })
                         }
-                        v.button("fav", if c.favorite { "★" } else { "☆" }, .ToggleFavorite(c.id), bone.Style {
-                            width: 36.0
-                            height: 36.0
-                            radius: 10.0
-                            background: if c.favorite { p.star_gold.fade(0.2) } else { p.subtle }
-                            color: if c.favorite { p.star_gold } else { p.muted }
-                            font_size: 18.0
-                            weight: .Bold
-                            press_opacity: 0.7
-                        })
                     }
-                    v.row("actions", bone.Style { gap: 8.0 }) { v =>
-                        v.button("call", "Call", .CallContact(c.id), bone.Style {
-                            flex: 1.0
-                            height: 36.0
-                            radius: 10.0
-                            background: p.call_green
-                            color: bone.WHITE
-                            font_size: 13.0
-                            weight: .Bold
-                            press_opacity: 0.8
-                        })
-                        v.button("msg", "Msg", .MessageContact(c.id), bone.Style {
-                            flex: 1.0
-                            height: 36.0
-                            radius: 10.0
-                            background: p.subtle
-                            color: p.ink
-                            font_size: 13.0
-                            weight: .Semibold
-                            press_opacity: 0.75
-                        })
-                        v.button("del", "Delete", .DeleteContact(c.id), bone.Style {
-                            height: 36.0
-                            padding_x: 12.0
-                            radius: 10.0
-                            background: p.accent.fade(0.14)
-                            color: p.accent
-                            font_size: 13.0
-                            weight: .Semibold
-                            press_opacity: 0.75
-                        })
-                    }
+                    v.lines("prev", "$prefix${th.preview}", 2, bone.Style { color: t.muted, font_size: 13.0 })
                 }
             }
         }
     }
 }
 
-priv fn draw_messages_tab(s: State, p: Palette, mut v: bone.View<Msg>) {
-    v.col("messages_page", bone.Style { flex: 1.0, gap: 10.0 }) { v =>
-        if s.contacts.is_empty() {
-            v.col("no_contacts", bone.Style {
-                flex: 1.0
-                align: .Center
-                justify: .Center
-                background: p.card
-                border_width: 1.0
-                border_color: p.border
-                radius: 16.0
-                padding: 20.0
-            }) { v =>
-                v.text("msg", "Add a contact in the Contacts tab to start messaging.", bone.Style { color: p.muted, font_size: 14.0, text_align: .Center })
-            }
-            return
-        }
-
-        let active_id = if find_contact_by_id(s.contacts, s.active_contact_id) is .Some(_) { s.active_contact_id } else { s.contacts[0].id }
-        let active_name = if find_contact_by_id(s.contacts, active_id) is .Some(idx) { s.contacts[idx].name.clone() } else { "Contact" }
-
-        v.strip("strip", bone.Style { height: 42.0, gap: 8.0, align: .Center }, bone.ScrollOptions { bars: false }) { v =>
-            for i in 0..s.contacts.len() {
-                let c = s.contacts[i]
-                let selected = c.id == active_id
-                let chip_label = if c.favorite { "★ ${c.name}" } else { c.name.clone() }
-                v.button("who_${c.id}", chip_label, .SelectThread(c.id), bone.Style {
-                    height: 34.0
-                    padding_x: 14.0
-                    radius: 17.0
-                    background: if selected { p.accent } else { p.card }
-                    border_width: 1.0
-                    border_color: if selected { p.accent } else { p.border }
-                    color: if selected { bone.WHITE } else { p.ink }
-                    font_size: 13.0
-                    weight: if selected { .Bold } else { .Medium }
-                    press_opacity: 0.75
-                })
-            }
-        }
-
-        v.scroll("history", bone.Style {
-            flex: 1.0
-            background: p.card
-            border_width: 1.0
-            border_color: p.border
-            radius: 16.0
-            padding: 12.0
-            gap: 8.0
-        }) { v =>
-            let shown_count: u64 = 0
-            for i in 0..s.messages.len() {
-                let m = s.messages[i]
-                if m.contact_id != active_id { continue }
-                shown_count += 1
-                v.row("m_${m.id}", bone.Style {
-                    width_pct: 100.0
-                    justify: if m.outgoing { .End } else { .Start }
-                }) { v =>
-                    v.col("bubble", bone.Style {
-                        max_width: 260.0
-                        padding_x: 12.0
-                        padding_y: 8.0
-                        radius: 14.0
-                        background: if m.outgoing { p.accent } else { p.subtle }
-                    }) { v =>
-                        v.text("body", m.body, bone.Style {
-                            color: if m.outgoing { bone.WHITE } else { p.ink }
-                            font_size: 14.0
-                        })
-                    }
-                }
-            }
-            if shown_count == 0 {
-                v.col("empty_thread", bone.Style { padding: 20.0, align: .Center }) { v =>
-                    v.text("msg", "No messages with $active_name yet.", bone.Style { color: p.muted, font_size: 13.0 })
-                }
-            }
-        }
-
-        let quick_replies = ["On my way!", "Call you back", "Sounds good"]
-        v.strip("quick_replies", bone.Style { height: 36.0, gap: 8.0, align: .Center }, bone.ScrollOptions { bars: false }) { v =>
-            for i in 0..quick_replies.len() {
-                let qr = quick_replies[i]
-                v.button("qr_$i", qr, .SendQuickReply(qr.clone()), bone.Style {
-                    height: 32.0
-                    padding_x: 12.0
-                    radius: 16.0
-                    background: p.accent.fade(0.14)
-                    border_width: 1.0
-                    border_color: p.accent.fade(0.35)
-                    color: p.accent
-                    font_size: 12.0
-                    weight: .Semibold
-                    press_scale: 0.96
-                    press_opacity: 0.75
-                })
-            }
-        }
-
-        v.row("composer", bone.Style { gap: 8.0, align: .Center }) { v =>
-            v.field(
-                "draft"
-                s.msg_draft
-                bone.Field { placeholder: "Message $active_name...", return_key: .Send, tint: p.accent }
-                bone.Style {
-                    flex: 1.0
-                    height: 44.0
-                    padding_x: 12.0
-                    radius: 12.0
-                    background: p.card
-                    border_width: 1.0
-                    border_color: p.border
-                    color: p.ink
-                    font_size: 14.0
-                }
-            ) { move t => .EditDraft(move t) }
-            v.on_submit(.SendMessage)
-            v.button("send", "Send", .SendMessage, bone.Style {
-                height: 44.0
-                padding_x: 18.0
-                radius: 12.0
-                background: p.accent
-                color: bone.WHITE
-                font_size: 14.0
-                weight: .Bold
-                press_scale: 0.96
-                press_opacity: 0.85
-            })
-        }
-    }
+pub struct Sound {}
+pub fn Sound.new() -> Sound { Sound {} }
+pub fn Sound.step(mut s: Sound, knobs: [f32; 64]) -> (f32, f32) {
+    let _ = knobs
+    (0.0, 0.0)
 }

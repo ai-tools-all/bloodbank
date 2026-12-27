@@ -1,84 +1,44 @@
 namespace app
 
-test "v2 header shows v1.1.0 and keypad dials, ticks, and hangs up" {
+test "dialer v2 loads real contacts, call log, and organizes SMS into contact-named threads" {
     let t = bone.Test.open<State, Msg>(State {}, draw, on)
-    assert t.text("root/header/ver_pill/version") == "v1.1.0"
+    t.wait(1.0)
 
-    t.tap("root/keypad_page/pad/row0/k2")
-    t.tap("root/keypad_page/pad/row1/k5")
-    t.tap("root/keypad_page/pad/row2/k8")
-    assert t.app.state.dialed == "258"
+    // Reply with granted permissions + real JSON data from Android JNI bridge
+    t.reply("dial", 200, "{\"contacts\":true,\"calls\":true,\"call_log\":true,\"sms_read\":true,\"sms_send\":true}")
+    t.reply("dial", 200, "[{\"id\":1,\"name\":\"Ada Lovelace\",\"number\":\"+1 555 234 0101\",\"favorite\":true},{\"id\":2,\"name\":\"Ken Thompson\",\"number\":\"5552340202\",\"favorite\":false}]")
+    t.reply("dial", 200, "[{\"id\":1,\"number\":\"+15552340101\",\"name\":\"\",\"call_type\":1,\"duration_s\":95,\"date_ms\":1000}]")
+    t.reply("dial", 200, "[{\"id\":1,\"address\":\"+15552340101\",\"body\":\"See you at 5\",\"outgoing\":false,\"date_ms\":2000},{\"id\":2,\"address\":\"5552340101\",\"body\":\"Sounds good!\",\"outgoing\":true,\"date_ms\":1500}]")
 
-    t.tap("root/keypad_page/call_bar/system_dial")
-    assert t.called("linking", "openURL") == "[\"tel:258\"]"
+    // Dial and place real call
+    t.tap("page/keypad_scroll/pad/r_0/k_1")
+    t.tap("page/keypad_scroll/pad/r_0/k_2")
+    t.tap("page/keypad_scroll/pad/r_0/k_3")
+    t.tap("page/keypad_scroll/actions/call_btn")
+    assert t.called("dial", "call").contains("123")
+    t.reply("dial", 200, "called")
 
-    t.tap("root/keypad_page/call_bar/call")
-    assert t.app.state.in_call
-    t.wait(3100.0)
-    assert t.app.state.call_seconds == 3
-    assert t.text("root/keypad_page/active_call/timer") == "00:03"
+    // Contacts tab: favorites filter
+    t.tap("page/tab_wrap/tabs/~choice1")
+    assert t.has("page/contacts_scroll/c_1")
+    assert t.has("page/contacts_scroll/c_2")
+    t.tap("page/contacts_scroll/cfilter/~choice1")
+    assert t.has("page/contacts_scroll/c_1")
+    assert !t.has("page/contacts_scroll/c_2")
 
-    t.tap("root/keypad_page/active_call/actions/hangup")
-    assert !t.app.state.in_call
-    assert t.app.state.recent_calls.len() == 1
-    assert t.app.state.recent_calls[0].seconds == 3
+    // Messages tab: both SMS grouped into 1 thread titled "Ada Lovelace"
+    t.tap("page/tab_wrap/tabs/~choice2")
+    assert t.text("page/msgs_scroll/th_0/top/who") == "Ada Lovelace"
+    assert t.text("page/msgs_scroll/th_0/top/cnt/n") == "2"
+
+    // Open thread and send quick reply via real SmsManager bridge
+    t.tap("page/msgs_scroll/th_0")
+    t.tap("page/thread_view/qreplies/qr_0")
+    assert t.called("dial", "send_sms").contains("On my way!")
+    t.reply("dial", 200, "sent")
 }
 
-test "v2 contacts tab adds contacts and filters favorites" {
-    let t = bone.Test.open<State, Msg>(State {}, draw, on)
-    t.tap("root/tabs/~choice1")
-    assert t.app.state.tab == 1
-
-    // Add a new contact (starts unstarred)
-    t.type_text("root/contacts_page/add_card/new_name", "Alan Turing")
-    t.type_text("root/contacts_page/add_card/new_phone", "+1-555-0199")
-    t.tap("root/contacts_page/add_card/add_btn")
-    assert t.app.state.contacts.len() == 4
-    assert t.has("root/contacts_page/c_4")
-
-    // Filter to Favorites: Ada (1) and Grace (2) visible; Ken (3) and Alan (4) hidden
-    t.tap("root/contacts_page/filter/~choice1")
-    assert t.app.state.favorites_only
-    assert t.has("root/contacts_page/c_1")
-    assert t.has("root/contacts_page/c_2")
-    assert !t.has("root/contacts_page/c_3")
-    assert !t.has("root/contacts_page/c_4")
-
-    // Switch back to All, star Alan (4), then filter Favorites again
-    t.tap("root/contacts_page/filter/~choice0")
-    assert !t.app.state.favorites_only
-    t.tap("root/contacts_page/c_4/top/fav")
-    assert t.app.state.contacts[3].favorite
-
-    t.tap("root/contacts_page/filter/~choice1")
-    assert t.has("root/contacts_page/c_4")
-}
-
-test "v2 messages tab sends typed messages and 1-tap quick replies" {
-    let t = bone.Test.open<State, Msg>(State {}, draw, on)
-    t.tap("root/tabs/~choice2")
-    assert t.app.state.tab == 2
-    assert t.app.state.messages.len() == 2
-
-    // Send a 1-tap quick reply
-    t.tap("root/messages_page/quick_replies/qr_0")
-    assert t.app.state.messages.len() == 3
-    assert t.text("root/messages_page/history/m_3/bubble/body") == "On my way!"
-
-    // Send another quick reply
-    t.tap("root/messages_page/quick_replies/qr_2")
-    assert t.app.state.messages.len() == 4
-    assert t.text("root/messages_page/history/m_4/bubble/body") == "Sounds good"
-
-    // Send a typed message
-    t.type_text("root/messages_page/composer/draft", "See you soon")
-    t.tap("root/messages_page/composer/send")
-    assert t.app.state.messages.len() == 5
-    assert t.app.state.msg_draft == ""
-    assert t.text("root/messages_page/history/m_5/bubble/body") == "See you soon"
-}
-
-test "v2 wander keeps tree consistent across interactions" {
+test "dialer v2 wander fuzz check" {
     let t = bone.Test.open<State, Msg>(State {}, draw, on)
     t.wander(40)
 }

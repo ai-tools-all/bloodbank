@@ -33,7 +33,14 @@ APP_ID="$(read_json app_id)"
 APP_NAME="$(read_json name)"
 VERSION_CODE="$(read_json version_code)"
 VERSION_NAME="$(read_json version_name)"
-EXTRA_PERMS="${BLOOD_BANK_EXTRA_PERMS:-}"
+MANIFEST_PERMS=""
+if [ -f "$APP_DIR/android-permissions.txt" ]; then
+  while IFS= read -r perm; do
+    [ -n "$perm" ] && MANIFEST_PERMS="${MANIFEST_PERMS}  <uses-permission android:name=\"${perm}\"/>
+"
+  done < "$APP_DIR/android-permissions.txt"
+fi
+EXTRA_PERMS="${MANIFEST_PERMS}${BLOOD_BANK_EXTRA_PERMS:-}"
 
 OUT_APK="${2:-$ROOT/build/apks/${APP_ID}-v${VERSION_CODE}.apk}"
 case "$OUT_APK" in

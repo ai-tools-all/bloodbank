@@ -25,6 +25,7 @@ pub fn DroidHost.more_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, module:
     if HAS_OTA && module == "ota" { did = h.ota_ship_call(token, method, args) }
     if HAS_SOCK && module == "sock" { did = h.sock_call(method, args) }
     if module == "bank" { did = h.bank_call(token, method, args) }
+    if module == "dial" { did = h.dial_call(token, method, args) }
     if did == .Unknown { did = h.live_call(token, module, method, args) }
     did
 }
@@ -45,6 +46,7 @@ pub fn DroidHost.more_event<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire, what:
         if HAS_PERSON && request / 100 == 200 / 100 { h.person_result(mut w, what, request, code, args) }
         if HAS_SHOP && request / 100 == 300 / 100 { h.shop_result(mut w, what, request, code, args) }
         if request / 100 == 400 / 100 { h.live_result(mut w, what, request, code, args) }
+        if what == AT_ANSWERED && request == DIAL_PERM_REQ { h.dial_perm_result(mut w) }
         return !w.words.is_empty()
     }
     match what / 100 {
