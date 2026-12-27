@@ -1,0 +1,84 @@
+namespace app
+
+test "v2 header shows v1.1.0 and keypad dials, ticks, and hangs up" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    assert t.text("root/header/ver_pill/version") == "v1.1.0"
+
+    t.tap("root/keypad_page/pad/row0/k2")
+    t.tap("root/keypad_page/pad/row1/k5")
+    t.tap("root/keypad_page/pad/row2/k8")
+    assert t.app.state.dialed == "258"
+
+    t.tap("root/keypad_page/call_bar/system_dial")
+    assert t.called("linking", "openURL") == "[\"tel:258\"]"
+
+    t.tap("root/keypad_page/call_bar/call")
+    assert t.app.state.in_call
+    t.wait(3100.0)
+    assert t.app.state.call_seconds == 3
+    assert t.text("root/keypad_page/active_call/timer") == "00:03"
+
+    t.tap("root/keypad_page/active_call/actions/hangup")
+    assert !t.app.state.in_call
+    assert t.app.state.recent_calls.len() == 1
+    assert t.app.state.recent_calls[0].seconds == 3
+}
+
+test "v2 contacts tab adds contacts and filters favorites" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.tap("root/tabs/~choice1")
+    assert t.app.state.tab == 1
+
+    // Add a new contact (starts unstarred)
+    t.type_text("root/contacts_page/add_card/new_name", "Alan Turing")
+    t.type_text("root/contacts_page/add_card/new_phone", "+1-555-0199")
+    t.tap("root/contacts_page/add_card/add_btn")
+    assert t.app.state.contacts.len() == 4
+    assert t.has("root/contacts_page/c_4")
+
+    // Filter to Favorites: Ada (1) and Grace (2) visible; Ken (3) and Alan (4) hidden
+    t.tap("root/contacts_page/filter/~choice1")
+    assert t.app.state.favorites_only
+    assert t.has("root/contacts_page/c_1")
+    assert t.has("root/contacts_page/c_2")
+    assert !t.has("root/contacts_page/c_3")
+    assert !t.has("root/contacts_page/c_4")
+
+    // Switch back to All, star Alan (4), then filter Favorites again
+    t.tap("root/contacts_page/filter/~choice0")
+    assert !t.app.state.favorites_only
+    t.tap("root/contacts_page/c_4/top/fav")
+    assert t.app.state.contacts[3].favorite
+
+    t.tap("root/contacts_page/filter/~choice1")
+    assert t.has("root/contacts_page/c_4")
+}
+
+test "v2 messages tab sends typed messages and 1-tap quick replies" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.tap("root/tabs/~choice2")
+    assert t.app.state.tab == 2
+    assert t.app.state.messages.len() == 2
+
+    // Send a 1-tap quick reply
+    t.tap("root/messages_page/quick_replies/qr_0")
+    assert t.app.state.messages.len() == 3
+    assert t.text("root/messages_page/history/m_3/bubble/body") == "On my way!"
+
+    // Send another quick reply
+    t.tap("root/messages_page/quick_replies/qr_2")
+    assert t.app.state.messages.len() == 4
+    assert t.text("root/messages_page/history/m_4/bubble/body") == "Sounds good"
+
+    // Send a typed message
+    t.type_text("root/messages_page/composer/draft", "See you soon")
+    t.tap("root/messages_page/composer/send")
+    assert t.app.state.messages.len() == 5
+    assert t.app.state.msg_draft == ""
+    assert t.text("root/messages_page/history/m_5/bubble/body") == "See you soon"
+}
+
+test "v2 wander keeps tree consistent across interactions" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.wander(40)
+}

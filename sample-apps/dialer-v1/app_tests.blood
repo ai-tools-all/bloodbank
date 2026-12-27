@@ -1,0 +1,79 @@
+namespace app
+
+test "keypad dials digits, starts call, ticks, opens system dialer, and hangs up" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    assert t.text("root/header/ver_pill/version") == "v1.0.0"
+
+    t.tap("root/keypad_page/pad/row0/k1")
+    t.tap("root/keypad_page/pad/row1/k5")
+    t.tap("root/keypad_page/pad/row3/k0")
+    assert t.app.state.dialed == "150"
+    assert t.text("root/keypad_page/display/number") == "150"
+
+    t.tap("root/keypad_page/display/top_row/edit_btns/back")
+    assert t.app.state.dialed == "15"
+
+    t.tap("root/keypad_page/call_bar/system_dial")
+    assert t.called("linking", "openURL") == "[\"tel:15\"]"
+
+    t.tap("root/keypad_page/call_bar/call")
+    assert t.app.state.in_call
+    assert t.app.state.call_number == "15"
+    assert t.text("root/keypad_page/active_call/timer") == "00:00"
+
+    t.wait(2100.0)
+    assert t.app.state.call_seconds == 2
+    assert t.text("root/keypad_page/active_call/timer") == "00:02"
+
+    t.tap("root/keypad_page/active_call/actions/hangup")
+    assert !t.app.state.in_call
+    assert t.app.state.recent_calls.len() == 1
+    assert t.app.state.recent_calls[0].seconds == 2
+    assert !t.app.state.recent_calls[0].active
+}
+
+test "contacts tab adds, calls, and deletes contacts" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    assert t.app.state.contacts.len() == 3
+
+    t.tap("root/tabs/~choice1")
+    assert t.app.state.tab == 1
+
+    t.type_text("root/contacts_page/add_card/new_name", "Alan Turing")
+    t.type_text("root/contacts_page/add_card/new_phone", "+1-555-0199")
+    t.tap("root/contacts_page/add_card/add_btn")
+    assert t.app.state.contacts.len() == 4
+    assert t.app.state.new_name == ""
+    assert t.app.state.new_phone == ""
+
+    t.tap("root/contacts_page/c_4/actions/call")
+    assert t.app.state.tab == 0
+    assert t.app.state.in_call
+    assert t.app.state.call_name == "Alan Turing"
+    t.tap("root/keypad_page/active_call/actions/hangup")
+
+    t.tap("root/tabs/~choice1")
+    t.tap("root/contacts_page/c_4/actions/del")
+    assert t.app.state.contacts.len() == 3
+}
+
+test "messages tab switches threads and sends a message" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    assert t.app.state.messages.len() == 2
+
+    t.tap("root/tabs/~choice2")
+    assert t.app.state.tab == 2
+    assert t.has("root/messages_page/history/m_1")
+    assert t.has("root/messages_page/history/m_2")
+
+    t.type_text("root/messages_page/composer/draft", "Hello Ada!")
+    t.tap("root/messages_page/composer/send")
+    assert t.app.state.messages.len() == 3
+    assert t.app.state.msg_draft == ""
+    assert t.text("root/messages_page/history/m_3/bubble/body") == "Hello Ada!"
+}
+
+test "wander keeps tree consistent across interactions" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.wander(40)
+}

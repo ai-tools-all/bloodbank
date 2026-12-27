@@ -1,0 +1,518 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum TimerStatus { Running, Paused, Done }
+
+pub struct Timer {
+    pub id: u64
+    pub name: str
+    pub total_secs: u64
+    pub remaining_secs: u64
+    pub status: TimerStatus = .Paused
+}
+
+pub struct State {
+    pub timers: Vec<Timer> = [
+        Timer {
+            id: 1
+            name: "Tea"
+            total_secs: 180
+            remaining_secs: 180
+            status: .Paused
+        }
+    ]
+    pub next_id: u64 = 2
+    pub draft_name: str = ""
+    pub draft_minutes: u64 = 5
+}
+
+@derive(Eq)
+pub enum Msg {
+    SetDraftName(str)
+    DecMinutes
+    IncMinutes
+    AddTimer
+    ToggleTimer(u64)
+    ResetTimer(u64)
+    DeleteTimer(u64)
+    Tick
+}
+
+pub struct Sound {}
+
+pub fn Sound.new() -> Sound { Sound {} }
+
+pub fn Sound.step(mut s: Sound, knobs: [f32; 64]) -> (f32, f32) {
+    let _ = s
+    let _ = knobs
+    (0.0, 0.0)
+}
+
+pub fn format_mmss(total_secs: u64) -> str {
+    let mins = total_secs / 60
+    let secs = total_secs % 60
+    let m_pad = if mins < 10 { "0" } else { "" }
+    let s_pad = if secs < 10 { "0" } else { "" }
+    "$m_pad$mins:$s_pad$secs"
+}
+
+priv fn status_label(status: TimerStatus) -> str {
+    match status {
+        .Running => "Running"
+        .Paused => "Paused"
+        .Done => "Done"
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Palette {
+    bg: bone.Color
+    surface: bone.Color
+    surface_alt: bone.Color
+    border: bone.Color
+    text: bone.Color
+    muted: bone.Color
+    accent: bone.Color
+    accent_soft: bone.Color
+    success: bone.Color
+    success_soft: bone.Color
+    warning: bone.Color
+    warning_soft: bone.Color
+    danger_text: bone.Color
+    danger_soft: bone.Color
+}
+
+priv fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: bone.rgb(0x111113)
+            surface: bone.rgb(0x1C1C20)
+            surface_alt: bone.rgb(0x25252B)
+            border: bone.rgb(0x2E2E36)
+            text: bone.rgb(0xFAFAFB)
+            muted: bone.rgb(0x9C9CA8)
+            accent: bone.rgb(0xDC1F3A)
+            accent_soft: bone.rgb(0xDC1F3A).fade(0.18)
+            success: bone.rgb(0x22C55E)
+            success_soft: bone.rgb(0x22C55E).fade(0.18)
+            warning: bone.rgb(0xF59E0B)
+            warning_soft: bone.rgb(0xF59E0B).fade(0.18)
+            danger_text: bone.rgb(0xFB7185)
+            danger_soft: bone.rgb(0xDC1F3A).fade(0.16)
+        }
+    } else {
+        Palette {
+            bg: bone.rgb(0xF8F8FA)
+            surface: bone.rgb(0xFFFFFF)
+            surface_alt: bone.rgb(0xF1F1F5)
+            border: bone.rgb(0xE4E4EC)
+            text: bone.rgb(0x141418)
+            muted: bone.rgb(0x686876)
+            accent: bone.rgb(0xDC1F3A)
+            accent_soft: bone.rgb(0xDC1F3A).fade(0.11)
+            success: bone.rgb(0x15803D)
+            success_soft: bone.rgb(0x16A34A).fade(0.12)
+            warning: bone.rgb(0xB45309)
+            warning_soft: bone.rgb(0xD97706).fade(0.12)
+            danger_text: bone.rgb(0xBE123C)
+            danger_soft: bone.rgb(0xDC1F3A).fade(0.10)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
+    match move msg {
+        .SetDraftName(text) => {
+            s.draft_name = move text
+        }
+        .DecMinutes => {
+            if s.draft_minutes > 1 {
+                s.draft_minutes -= 1
+                cmds.haptic(.Select)
+            }
+        }
+        .IncMinutes => {
+            if s.draft_minutes < 180 {
+                s.draft_minutes += 1
+                cmds.haptic(.Select)
+            }
+        }
+        .AddTimer => {
+            let trimmed = s.draft_name.trim()
+            let name = if trimmed.is_empty() { "Timer ${s.next_id}" } else { trimmed.clone() }
+            let secs = s.draft_minutes * 60
+            let id = s.next_id
+            s.next_id += 1
+            s.timers.push(Timer {
+                id
+                name: move name
+                total_secs: secs
+                remaining_secs: secs
+                status: .Paused
+            })
+            s.draft_name = ""
+            cmds.haptic(.Light)
+            cmds.animate()
+        }
+        .ToggleTimer(id) => {
+            for i in 0..s.timers.len() {
+                if s.timers[i].id == id {
+                    match s.timers[i].status {
+                        .Running => {
+                            s.timers[i].status = .Paused
+                            cmds.haptic(.Select)
+                        }
+                        .Paused => {
+                            if s.timers[i].remaining_secs == 0 {
+                                s.timers[i].remaining_secs = s.timers[i].total_secs
+                            }
+                            s.timers[i].status = .Running
+                            cmds.haptic(.Light)
+                        }
+                        .Done => {
+                            s.timers[i].remaining_secs = s.timers[i].total_secs
+                            s.timers[i].status = .Running
+                            cmds.haptic(.Light)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        .ResetTimer(id) => {
+            for i in 0..s.timers.len() {
+                if s.timers[i].id == id {
+                    s.timers[i].remaining_secs = s.timers[i].total_secs
+                    s.timers[i].status = .Paused
+                    cmds.haptic(.Select)
+                    break
+                }
+            }
+        }
+        .DeleteTimer(id) => {
+            s.timers.retain { t => t.id != id }
+            cmds.haptic(.Warning)
+            cmds.animate()
+        }
+        .Tick => {
+            let finished = false
+            for i in 0..s.timers.len() {
+                if s.timers[i].status is .Running {
+                    if s.timers[i].remaining_secs > 1 {
+                        s.timers[i].remaining_secs -= 1
+                    } else {
+                        s.timers[i].remaining_secs = 0
+                        s.timers[i].status = .Done
+                        finished = true
+                    }
+                }
+            }
+            if finished {
+                cmds.haptic(.Success)
+            }
+        }
+    }
+}
+
+priv fn draw_timer_card(t: Timer, pal: Palette, mut v: bone.View<Msg>) {
+    let status_fg = match t.status {
+        .Running => pal.accent
+        .Paused => pal.muted
+        .Done => pal.success
+    }
+    let status_bg = match t.status {
+        .Running => pal.accent_soft
+        .Paused => pal.surface_alt
+        .Done => pal.success_soft
+    }
+    let card_border = match t.status {
+        .Running => pal.accent.fade(0.45)
+        .Paused => pal.border
+        .Done => pal.success.fade(0.45)
+    }
+    let pct: f32 = if t.total_secs > 0 {
+        t.remaining_secs.to_f32() * 100.0 / t.total_secs.to_f32()
+    } else {
+        0.0
+    }
+    let bar_color = match t.status {
+        .Running => pal.accent
+        .Paused => pal.muted.fade(0.5)
+        .Done => pal.success
+    }
+    let toggle_label = match t.status {
+        .Running => "Pause"
+        .Paused => "Start"
+        .Done => "Restart"
+    }
+    let toggle_bg = match t.status {
+        .Running => pal.warning_soft
+        .Paused => pal.accent
+        .Done => pal.accent
+    }
+    let toggle_fg = match t.status {
+        .Running => pal.warning
+        .Paused => bone.WHITE
+        .Done => bone.WHITE
+    }
+
+    v.col("timer_${t.id}", bone.Style {
+        background: pal.surface
+        border_width: 1.0
+        border_color: card_border
+        radius: 16.0
+        padding: 16.0
+        gap: 12.0
+    }) { v =>
+        v.row("top", bone.Style { justify: .Between, align: .Center, gap: 8.0 }) { v =>
+            v.text("name", t.name, bone.Style {
+                color: pal.text
+                font_size: 17.0
+                weight: .Semibold
+                shrink: 1.0
+            })
+            v.row("status_pill", bone.Style {
+                background: status_bg
+                radius: 999.0
+                padding_x: 10.0
+                padding_y: 4.0
+            }) { v =>
+                v.text("status", status_label(t.status), bone.Style {
+                    color: status_fg
+                    font_size: 12.0
+                    weight: .Semibold
+                })
+            }
+        }
+
+        v.text("clock", format_mmss(t.remaining_secs), bone.Style {
+            color: if t.status is .Done { pal.success } else { pal.text }
+            font_size: 40.0
+            weight: .Bold
+            font: .Mono
+            tabular: true
+            letter_spacing: 1.0
+        })
+
+        v.col("progress_track", bone.Style {
+            height: 5.0
+            background: pal.surface_alt
+            radius: 3.0
+            overflow: .Hidden
+        }) { v =>
+            v.space("progress_fill", bone.Style {
+                height: 5.0
+                width_pct: pct
+                background: bar_color
+                radius: 3.0
+            })
+        }
+
+        v.row("actions", bone.Style { gap: 8.0 }) { v =>
+            v.button("toggle", toggle_label, .ToggleTimer(t.id), bone.Style {
+                grow: 1.0
+                height: 40.0
+                radius: 10.0
+                background: toggle_bg
+                color: toggle_fg
+                font_size: 14.0
+                weight: .Semibold
+                press_opacity: 0.78
+            })
+            v.button("reset", "Reset", .ResetTimer(t.id), bone.Style {
+                height: 40.0
+                padding_x: 14.0
+                radius: 10.0
+                background: pal.surface_alt
+                border_width: 1.0
+                border_color: pal.border
+                color: pal.text
+                font_size: 14.0
+                weight: .Medium
+                press_opacity: 0.72
+            })
+            v.button("delete", "Delete", .DeleteTimer(t.id), bone.Style {
+                height: 40.0
+                padding_x: 14.0
+                radius: 10.0
+                background: pal.danger_soft
+                color: pal.danger_text
+                font_size: 14.0
+                weight: .Medium
+                press_opacity: 0.72
+            })
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: bone.View<Msg>) {
+    let pal = palette(v.env.dark)
+    v.status_bar(if v.env.dark { .Light } else { .Dark })
+
+    let has_running = false
+    for i in 0..s.timers.len() {
+        if s.timers[i].status is .Running {
+            has_running = true
+        }
+    }
+    if has_running {
+        v.every("tick", 1000.0, .Tick)
+    }
+
+    v.scroll("page", bone.Style {
+        flex: 1.0
+        background: pal.bg
+        padding_top: v.env.top + 16.0
+        padding_bottom: v.env.bottom + 24.0
+        padding_x: 16.0
+        gap: 16.0
+    }) { v =>
+        v.row("header", bone.Style { justify: .Between, align: .Center, gap: 12.0 }) { v =>
+            v.col("titles", bone.Style { gap: 2.0, shrink: 1.0 }) { v =>
+                v.text("title", "Blood Timers", bone.Style {
+                    color: pal.text
+                    font_size: 28.0
+                    weight: .Bold
+                    letter_spacing: -0.4
+                })
+                v.text("subtitle", "Focused countdowns", bone.Style {
+                    color: pal.muted
+                    font_size: 14.0
+                    weight: .Regular
+                })
+            }
+            v.row("version_badge", bone.Style {
+                background: pal.accent_soft
+                border_width: 1.0
+                border_color: pal.accent.fade(0.35)
+                radius: 999.0
+                padding_x: 11.0
+                padding_y: 5.0
+            }) { v =>
+                v.text("label", "v1.0.0", bone.Style {
+                    color: pal.accent
+                    font_size: 12.0
+                    weight: .Bold
+                    font: .Mono
+                })
+            }
+        }
+
+        v.col("composer", bone.Style {
+            background: pal.surface
+            border_width: 1.0
+            border_color: pal.border
+            radius: 16.0
+            padding: 16.0
+            gap: 12.0
+        }) { v =>
+            v.text("heading", "NEW TIMER", bone.Style {
+                color: pal.muted
+                font_size: 11.0
+                weight: .Bold
+                letter_spacing: 1.0
+            })
+
+            v.field("name", s.draft_name, bone.Field {
+                placeholder: "Timer name (e.g. Coffee)"
+                placeholder_color: pal.muted
+                return_key: .Done
+                capitalize: .Sentences
+                max_length: 40
+                tint: pal.accent
+            }, bone.Style {
+                height: 44.0
+                padding_x: 12.0
+                radius: 10.0
+                background: pal.surface_alt
+                border_width: 1.0
+                border_color: pal.border
+                color: pal.text
+                font_size: 15.0
+            }) { move text => .SetDraftName(move text) }
+            v.on_submit(.AddTimer)
+
+            v.row("controls", bone.Style { justify: .Between, align: .Center, gap: 10.0 }) { v =>
+                v.row("stepper", bone.Style {
+                    background: pal.surface_alt
+                    border_width: 1.0
+                    border_color: pal.border
+                    radius: 10.0
+                    padding: 4.0
+                    gap: 4.0
+                    align: .Center
+                }) { v =>
+                    v.button("dec", "-1m", .DecMinutes, bone.Style {
+                        height: 34.0
+                        padding_x: 10.0
+                        radius: 8.0
+                        background: pal.surface
+                        color: pal.text
+                        font_size: 13.0
+                        weight: .Semibold
+                        press_opacity: 0.7
+                    })
+                    v.text("duration", "${s.draft_minutes}m", bone.Style {
+                        min_width: 48.0
+                        text_align: .Center
+                        color: pal.text
+                        font_size: 15.0
+                        weight: .Bold
+                        font: .Mono
+                        tabular: true
+                    })
+                    v.button("inc", "+1m", .IncMinutes, bone.Style {
+                        height: 34.0
+                        padding_x: 10.0
+                        radius: 8.0
+                        background: pal.surface
+                        color: pal.text
+                        font_size: 13.0
+                        weight: .Semibold
+                        press_opacity: 0.7
+                    })
+                }
+
+                v.button("add", "Add Timer", .AddTimer, bone.Style {
+                    grow: 1.0
+                    height: 42.0
+                    radius: 10.0
+                    background: pal.accent
+                    color: bone.WHITE
+                    font_size: 15.0
+                    weight: .Semibold
+                    press_opacity: 0.8
+                })
+            }
+        }
+
+        v.col("list", bone.Style { gap: 12.0 }) { v =>
+            if s.timers.is_empty() {
+                v.col("empty", bone.Style {
+                    background: pal.surface
+                    border_width: 1.0
+                    border_color: pal.border
+                    radius: 16.0
+                    padding: 24.0
+                    align: .Center
+                    gap: 6.0
+                }) { v =>
+                    v.text("title", "No timers yet", bone.Style {
+                        color: pal.text
+                        font_size: 16.0
+                        weight: .Semibold
+                    })
+                    v.text("hint", "Add a timer above to begin counting down.", bone.Style {
+                        color: pal.muted
+                        font_size: 13.0
+                        text_align: .Center
+                    })
+                }
+            } else {
+                for i in 0..s.timers.len() {
+                    draw_timer_card(s.timers[i], pal, mut v)
+                }
+            }
+        }
+    }
+}

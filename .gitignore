@@ -7,3 +7,11 @@
 *.o
 *.obj
 .kata.local.toml
+build/
+runtime/build/
+runtime/workspace.blood
+data/
+*.apk
+*.raw
+*.keystore
+publisher.key.json

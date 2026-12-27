@@ -1,0 +1,65 @@
+namespace app
+
+test "pre-seeded Tea timer starts paused at 03:00 with v1.0.0 header" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    assert t.text("page/header/titles/title") == "Blood Timers"
+    assert t.text("page/header/version_badge/label") == "v1.0.0"
+    assert t.text("page/list/timer_1/top/name") == "Tea"
+    assert t.text("page/list/timer_1/clock") == "03:00"
+    assert t.text("page/list/timer_1/top/status_pill/status") == "Paused"
+    // No running timer yet, so waiting does not count down.
+    t.wait(2000.0)
+    assert t.text("page/list/timer_1/clock") == "03:00"
+}
+
+test "add timer, start, countdown, pause, reset, and delete" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.type_text("page/composer/name", "Espresso")
+    t.tap("page/composer/controls/stepper/dec")
+    t.tap("page/composer/controls/stepper/dec")
+    t.tap("page/composer/controls/stepper/dec")
+    t.tap("page/composer/controls/stepper/dec")
+    assert t.text("page/composer/controls/stepper/duration") == "1m"
+    t.tap("page/composer/controls/add")
+
+    assert t.has("page/list/timer_2")
+    assert t.text("page/list/timer_2/top/name") == "Espresso"
+    assert t.text("page/list/timer_2/clock") == "01:00"
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Paused"
+
+    // Start countdown and tick 1 second at a time.
+    t.tap("page/list/timer_2/actions/toggle")
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Running"
+    t.wait(1000.0)
+    assert t.text("page/list/timer_2/clock") == "00:59"
+    t.wait(1000.0)
+    assert t.text("page/list/timer_2/clock") == "00:58"
+
+    // Pause stops countdown.
+    t.tap("page/list/timer_2/actions/toggle")
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Paused"
+    t.wait(2000.0)
+    assert t.text("page/list/timer_2/clock") == "00:58"
+
+    // Reset restores original duration.
+    t.tap("page/list/timer_2/actions/reset")
+    assert t.text("page/list/timer_2/clock") == "01:00"
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Paused"
+
+    // Let timer finish and verify Done status + success haptic.
+    t.tap("page/list/timer_2/actions/toggle")
+    t.wait(60_000.0)
+    assert t.text("page/list/timer_2/clock") == "00:00"
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Done"
+    assert t.called("haptics", "play") == "[\"success\"]"
+
+    // Delete removes the timer card.
+    t.tap("page/list/timer_2/actions/delete")
+    assert !t.has("page/list/timer_2")
+    assert t.has("page/list/timer_1")
+}
+
+test "wander keeps view tree consistent across themes and orientations" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.wander(40)
+}

@@ -122,11 +122,11 @@ more = '        Dep { name: "ota", source: .Path { path: "../ota" }, allow_ffi: 
 write("bone/package.blood", 
     'Package {\n    name: "bone"\n    version: "' + VERSION + '"\n' + ffi("bone") + "}\n")
 first = '"ota", ' if engine else ""
-write("workspace.blood", f'Workspace {{ members: ["bone", {first}"entry", "droid", "{app}"] }}\n')
-# One front door for each phone.
-for door in ("entry", "droid"):
+write("workspace.blood", f'Workspace {{ toolchain: "0.0.25", members: ["bone", {first}"droid", "{app}"] }}\n')
+# Android front door.
+for door in ("droid",):
     write(f"{door}/package.blood",
         'Package {\n    name: "' + door + '"\n    version: "' + VERSION + '"\n    deps: [\n'
         '        Dep { name: "bone", source: .Path { path: "../bone" }, allow_ffi: true }\n'
-        '        Dep { name: "app", source: .Path { path: "../' + app + '" }, allow_ffi: true, caps: [.Fs] }\n' + more + '    ]\n' + ffi(door) + "}\n")
+        '        Dep { name: "app", source: .Path { path: "../' + app + '" }, allow_ffi: true, caps: [.Fs, .Clock, .Net, .Random, .Stdio] }\n' + more + '    ]\n' + ffi(door) + "}\n")
 print(len(names("bone")), "names for bone")

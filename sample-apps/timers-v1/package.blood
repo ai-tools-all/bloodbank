@@ -1,0 +1,8 @@
+Package {
+    name: "app"
+    version: "1.0.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "bone", source: .Path { path: "../../runtime/bone" }, allow_ffi: true }
+    ]
+}

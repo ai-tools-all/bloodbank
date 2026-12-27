@@ -1,0 +1,79 @@
+namespace app
+
+test "v1.1.0 header shows version badge and active count pill" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    assert t.text("page/header/titles/title") == "Blood Timers"
+    assert t.text("page/header/badges/version_badge/label") == "v1.1.0"
+    assert t.text("page/header/badges/active_pill/label") == "0 active"
+    assert t.text("page/list/timer_1/top/name") == "Tea"
+    assert t.text("page/list/timer_1/clock") == "03:00"
+}
+
+test "quick presets start immediately, Pause All and Clear Done work" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+
+    // 1-tap quick preset 1m creates and immediately starts timer_2.
+    t.tap("page/presets/buttons/p1")
+    assert t.has("page/list/timer_2")
+    assert t.text("page/list/timer_2/top/name") == "Quick 1m"
+    assert t.text("page/list/timer_2/clock") == "01:00"
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Running"
+    assert t.text("page/header/badges/active_pill/label") == "1 active"
+
+    // 1-tap quick preset 3m creates and starts timer_3 too.
+    t.tap("page/presets/buttons/p3")
+    assert t.has("page/list/timer_3")
+    assert t.text("page/list/timer_3/clock") == "03:00"
+    assert t.text("page/header/badges/active_pill/label") == "2 active"
+
+    // Tick 1 second: both running timers decrement, paused Tea timer stays at 03:00.
+    t.wait(1000.0)
+    assert t.text("page/list/timer_1/clock") == "03:00"
+    assert t.text("page/list/timer_2/clock") == "00:59"
+    assert t.text("page/list/timer_3/clock") == "02:59"
+
+    // Pause All pauses every running timer.
+    t.tap("page/bulk_actions/pause_all")
+    assert t.text("page/header/badges/active_pill/label") == "0 active"
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Paused"
+    assert t.text("page/list/timer_3/top/status_pill/status") == "Paused"
+    t.wait(2000.0)
+    assert t.text("page/list/timer_2/clock") == "00:59"
+
+    // Resume timer_2 and let it finish, then Clear Done removes only timer_2.
+    t.tap("page/list/timer_2/actions/toggle")
+    t.wait(59_000.0)
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Done"
+    assert t.called("haptics", "play") == "[\"success\"]"
+
+    t.tap("page/bulk_actions/clear_done")
+    assert !t.has("page/list/timer_2")
+    assert t.has("page/list/timer_1")
+    assert t.has("page/list/timer_3")
+}
+
+test "add custom timer, reset, and delete in v2" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.type_text("page/composer/name", "Focus")
+    t.tap("page/composer/controls/stepper/inc")
+    assert t.text("page/composer/controls/stepper/duration") == "6m"
+    t.tap("page/composer/controls/add")
+    assert t.text("page/list/timer_2/top/name") == "Focus"
+    assert t.text("page/list/timer_2/clock") == "06:00"
+
+    t.tap("page/list/timer_2/actions/toggle")
+    t.wait(2000.0)
+    assert t.text("page/list/timer_2/clock") == "05:58"
+
+    t.tap("page/list/timer_2/actions/reset")
+    assert t.text("page/list/timer_2/clock") == "06:00"
+    assert t.text("page/list/timer_2/top/status_pill/status") == "Paused"
+
+    t.tap("page/list/timer_2/actions/delete")
+    assert !t.has("page/list/timer_2")
+}
+
+test "wander keeps view tree consistent across themes and orientations" {
+    let t = bone.Test.open<State, Msg>(State {}, draw, on)
+    t.wander(40)
+}
